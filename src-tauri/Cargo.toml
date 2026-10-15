@@ -1,0 +1,30 @@
+[package]
+name = "stellate-mind"
+version = "0.1.0"
+description = "StellateMind — 3D 神经球 / 2D 思维导图头脑风暴看板（桌面版）"
+authors = ["StellateMind"]
+edition = "2021"
+
+[lib]
+name = "stellate_mind_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

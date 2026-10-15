@@ -1,0 +1,72 @@
+{
+  "topic": "示例脑暴",
+  "diverge": "balanced",
+  "divergeLevel": 57,
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "updatedAt": "2026-01-01T00:00:00.000Z",
+  "nodes": [
+    {
+      "id": "root",
+      "parent": null,
+      "label": "示例脑暴",
+      "detail": "这是一个示例主题：右键任意节点就能让 AI 接着展开",
+      "favorite": false
+    },
+    {
+      "id": "b1",
+      "parent": "root",
+      "label": "用户真正想要什么",
+      "detail": "先别急着想方案，把问题本身问清楚",
+      "favorite": false
+    },
+    {
+      "id": "b1-1",
+      "parent": "b1",
+      "label": "场景化描述",
+      "detail": "用一句话讲出「谁在什么情况下卡住了」",
+      "favorite": false
+    },
+    {
+      "id": "b1-2",
+      "parent": "b1",
+      "label": "找反例",
+      "detail": "什么情况下这个需求根本不成立",
+      "favorite": false
+    },
+    {
+      "id": "b2",
+      "parent": "root",
+      "label": "现有做法哪里不顺",
+      "detail": "把现在凑合用的办法列出来，逐条挑刺",
+      "favorite": false
+    },
+    {
+      "id": "b3",
+      "parent": "root",
+      "label": "技术上有哪些新可能",
+      "detail": "最近一年新出现的能力里，有没有能一步跨过去的",
+      "favorite": true
+    },
+    {
+      "id": "b4",
+      "parent": "root",
+      "label": "换个完全不同的视角",
+      "detail": "跳出本行业，看看别人是怎么解决的",
+      "favorite": false
+    },
+    {
+      "id": "b4-1",
+      "parent": "b4",
+      "label": "极端假设",
+      "detail": "如果预算为零 / 时间只有一天，会怎么做",
+      "favorite": false
+    },
+    {
+      "id": "b5",
+      "parent": "root",
+      "label": "最小的第一步是什么",
+      "detail": "今天就能动手、且能验证方向的那一件小事",
+      "favorite": false
+    }
+  ]
+}

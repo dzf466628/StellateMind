@@ -1,0 +1,17 @@
+# Rust / Tauri 构建产物
+src-tauri/target/
+src-tauri/gen/
+
+# 前端打包暂存（build.rs 每次构建自动刷新）
+desktop-dist/
+
+# 依赖
+node_modules/
+
+# 本地杂项
+*.log
+*.tmp
+
+
+# 大文件自动排除（>100MB）
+/src-tauri/target/release/deps/stellate_mind_lib.lib
