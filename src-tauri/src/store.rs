@@ -84,6 +84,10 @@ impl AppState {
     pub fn lock_path(&self) -> PathBuf {
         self.data_dir.join("agent.lock")
     }
+    /// 回收站目录（删除的主题 / 子树存档）
+    pub fn trash_dir(&self) -> PathBuf {
+        self.data_dir.join("trash")
+    }
 }
 
 pub fn now_ms() -> u128 {
@@ -438,6 +442,123 @@ pub fn delete_subtree(state: &AppState, node_id: &str) -> Result<usize, (u16, St
     graph["updatedAt"] = json!(now_iso());
     write_json_atomic(&gp, &graph).map_err(|e| (500, e))?;
     Ok(removed)
+}
+
+// ---------- 回收站 ----------
+
+/// 收集将被删除的子树信息（节点数组、子树根 label、原父 id、原父 label），
+/// 供删除前存档进回收站。节点必须存在，否则返回 None。
+pub fn subtree_records(graph: &Value, node_id: &str) -> Option<(Vec<Value>, String, String, String)> {
+    let nodes = graph.get("nodes")?.as_array()?;
+    let target = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(|x| x.as_str()) == Some(node_id))?;
+    let mut doomed: Vec<String> = vec![node_id.to_string()];
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for n in nodes.iter() {
+            let id = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let parent = n.get("parent").and_then(|x| x.as_str()).unwrap_or("");
+            if !id.is_empty() && !doomed.iter().any(|d| d == id) && doomed.iter().any(|d| d == parent) {
+                doomed.push(id.to_string());
+                grown = true;
+            }
+        }
+    }
+    let removed_nodes: Vec<Value> = nodes
+        .iter()
+        .filter(|n| {
+            let id = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            doomed.iter().any(|d| d == id)
+        })
+        .cloned()
+        .collect();
+    let root_label = target
+        .get("label")
+        .and_then(|l| l.as_str())
+        .unwrap_or(node_id)
+        .to_string();
+    let parent_id = target
+        .get("parent")
+        .and_then(|p| p.as_str())
+        .unwrap_or("root")
+        .to_string();
+    let parent_label = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(|x| x.as_str()) == Some(parent_id.as_str()))
+        .and_then(|n| n.get("label"))
+        .and_then(|l| l.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some((removed_nodes, root_label, parent_id, parent_label))
+}
+
+/// 存档一条回收站记录，返回生成的 id
+pub fn trash_save(state: &AppState, mut record: Value) -> Result<String, String> {
+    let dir = state.trash_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let id = format!("{:x}_{}", now_ms() as u64, std::process::id());
+    if let Some(obj) = record.as_object_mut() {
+        obj.insert("id".into(), json!(id));
+    }
+    write_json_atomic(&dir.join(format!("{id}.json")), &record)?;
+    Ok(id)
+}
+
+/// 列出回收站（按删除时间倒序），坏文件跳过
+pub fn trash_list(state: &AppState) -> Vec<Value> {
+    let dir = state.trash_dir();
+    let mut out: Vec<Value> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            if !fname.ends_with(".json") {
+                continue;
+            }
+            if let Some((_, v)) = read_json_file(&dir.join(&fname)) {
+                let rtype = v.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                let name = if rtype == "topic" {
+                    v.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string()
+                } else {
+                    v.get("rootLabel").and_then(|n| n.as_str()).unwrap_or("").to_string()
+                };
+                let topic = v
+                    .get("topic")
+                    .and_then(|t| t.as_str())
+                    .map(String::from)
+                    .unwrap_or_default();
+                let count = match rtype.as_str() {
+                    "topic" => v
+                        .get("data")
+                        .and_then(|d| d.get("nodes"))
+                        .and_then(|n| n.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0),
+                    _ => v
+                        .get("nodes")
+                        .and_then(|n| n.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0),
+                };
+                out.push(json!({
+                    "id": v.get("id").and_then(|i| i.as_str()).map(String::from)
+                        .unwrap_or_else(|| fname.trim_end_matches(".json").to_string()),
+                    "type": rtype,
+                    "name": name,
+                    "topic": topic,
+                    "count": count,
+                    "deletedAt": v.get("deletedAt").and_then(|d| d.as_str()).unwrap_or("")
+                }));
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let ka = a.get("deletedAt").and_then(|d| d.as_str()).unwrap_or("");
+        let kb = b.get("deletedAt").and_then(|d| d.as_str()).unwrap_or("");
+        kb.cmp(ka)
+    });
+    out
 }
 
 /// POST /api/queue/consume —— process-queue.js 的 HTTP 化：

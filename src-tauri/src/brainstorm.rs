@@ -189,6 +189,42 @@ fn flatten_tree(tree: &Value) -> Vec<Value> {
     nodes
 }
 
+/// 请求级 LLM 覆盖（对齐 tnfb 的 sanitizeLlm）：来自前端的自定义供应商配置，
+/// 仅本次请求有效，绝不落盘。无效/缺失时返回 None 走内置兜底配置。
+fn resolve_llm(state: &AppState, body: &Value) -> Result<LlmConfig, (u16, String)> {
+    let base_cfg = crate::llm::load_config(&state.data_dir)
+        .ok_or((400, "未配置生成模型（llm.json 已禁用或缺少 apiKey）".to_string()))?;
+    if let Some(llm) = body.get("llm").and_then(|l| l.as_object()) {
+        let base_url = llm
+            .get("baseUrl")
+            .and_then(|b| b.as_str())
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        let api_key = llm
+            .get("apiKey")
+            .and_then(|k| k.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let model = llm
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let valid = (base_url.starts_with("http://") || base_url.starts_with("https://"))
+            && !api_key.is_empty()
+            && !model.is_empty();
+        if valid {
+            return Ok(LlmConfig {
+                enabled: true,
+                base_url,
+                api_key,
+                model,
+            });
+        }
+    }
+    Ok(base_cfg)
+}
+
 pub fn generate(state: &AppState, body: &Value) -> Result<Value, (u16, String)> {
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("");
     // 互斥：一次只跑一个同步生成任务
@@ -203,8 +239,8 @@ pub fn generate(state: &AppState, body: &Value) -> Result<Value, (u16, String)> 
 }
 
 fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (u16, String)> {
-    let cfg: LlmConfig = crate::llm::load_config(&state.data_dir)
-        .ok_or((400, "未配置生成模型（llm.json 已禁用或缺少 apiKey）".to_string()))?;
+    // 请求级 LLM 覆盖（body.llm）优先于内置兜底配置
+    let cfg: LlmConfig = resolve_llm(state, body)?;
 
     if mode == "new" {
         let topic = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
@@ -579,8 +615,7 @@ fn chat_inner(
     graph: &mut Value,
     _empty: &Value,
 ) -> Result<Value, (u16, String)> {
-    let cfg: LlmConfig = crate::llm::load_config(&state.data_dir)
-        .ok_or((400, "未配置生成模型（llm.json 已禁用或缺少 apiKey）".to_string()))?;
+    let cfg: LlmConfig = resolve_llm(state, body)?;
     let history = body.get("history").cloned().unwrap_or(Value::Null);
     let messages = build_chat_messages(graph, message, &history);
     let lvl = graph.get("divergeLevel").and_then(|d| d.as_u64()).unwrap_or(50);

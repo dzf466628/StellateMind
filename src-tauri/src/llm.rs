@@ -404,6 +404,60 @@ pub fn call_llm_json(
     ))
 }
 
+/// 模型接入探测：无状态转发（Key 不落盘），GET {base}/models 列模型并测延迟
+pub fn probe(base_url: &str, api_key: &str) -> Value {
+    let t0 = std::time::Instant::now();
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    let key = api_key.trim().to_string();
+    if !base.starts_with("http://") && !base.starts_with("https://") || key.is_empty() {
+        return json!({ "ok": false, "error": "Base URL 与 API Key 必填", "ms": 0 });
+    }
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": e.to_string(), "ms": 0 }),
+    };
+    match client
+        .get(format!("{base}/models"))
+        .bearer_auth(&key)
+        .send()
+    {
+        Ok(resp) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return json!({ "ok": false, "error": format!("HTTP {status}：{}", truncate(&text, 200)), "ms": ms });
+            }
+            match serde_json::from_str::<Value>(&text) {
+                Ok(d) => {
+                    let models: Vec<String> = d
+                        .get("data")
+                        .or_else(|| d.get("models"))
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| {
+                                    m.get("id")
+                                        .or_else(|| m.get("name"))
+                                        .and_then(|x| x.as_str())
+                                        .map(String::from)
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({ "ok": true, "models": models, "ms": ms })
+                }
+                Err(e) => json!({ "ok": false, "error": format!("响应解析失败: {e}"), "ms": ms }),
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": e.to_string(), "ms": t0.elapsed().as_millis() as u64 }),
+    }
+}
+
 fn call_llm_branches(cfg: &LlmConfig, user_prompt: &str, data_dir: &Path) -> Result<Vec<Value>, String> {
     let messages = vec![
         json!({ "role": "system", "content": "你是头脑风暴看板的发散引擎。严格只输出一个 JSON 对象，不输出 markdown 代码块、不解释。label 用简短中文（4-12 字），detail 一句话（15-40 字）。" }),

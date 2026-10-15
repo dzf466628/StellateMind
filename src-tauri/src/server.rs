@@ -34,7 +34,9 @@ fn json_response(code: u16, value: &Value) -> Response<std::io::Cursor<Vec<u8>>>
     resp
 }
 
-/// 绑定端口（3210 起步顺延 20 次），并启动 4 个 worker 线程；返回实际端口
+/// 绑定端口（3210 起步顺延 20 次），启动单 worker 串行处理；返回实际端口。
+/// 说明：tiny_http 0.12 多线程 accept 存在偶发请求解析错位（表现为随机 404），
+/// 本地低并发场景单线程串行最稳，且天然为写回提供互斥语义。
 pub fn start_server(state: Arc<AppState>) -> Result<u16, String> {
     let mut port = 3210u16;
     let server = loop {
@@ -45,12 +47,9 @@ pub fn start_server(state: Arc<AppState>) -> Result<u16, String> {
         }
     };
     ACTIVE_PORT.store(port, Ordering::Relaxed);
+    let st = Arc::clone(&state);
     let server = Arc::new(server);
-    for _ in 0..4 {
-        let s = Arc::clone(&server);
-        let st = Arc::clone(&state);
-        std::thread::spawn(move || worker_loop(&st, &s));
-    }
+    std::thread::spawn(move || worker_loop(&st, &server));
     Ok(port)
 }
 
@@ -195,6 +194,9 @@ fn route(
                     "items": read_jsonl(&state.queue_path(), Some(200))
                 }));
             }
+            "/api/trash" => {
+                return Ok(json!({ "ok": true, "items": trash_list(state) }));
+            }
             "/api/agent-status" => {
                 let mut v = agent_status(state, port);
                 // 兜底模型开关：前端据此把「离线」细分为「未连接但有兜底」
@@ -293,6 +295,13 @@ fn route(
                 if !fp.exists() {
                     return Err((404, "主题不存在".into()));
                 }
+                // 先入回收站（失败不阻塞删除）
+                if let Some((_, data)) = read_json_file(&fp) {
+                    let _ = trash_save(
+                        state,
+                        json!({ "type": "topic", "name": name, "data": data, "deletedAt": now_iso() }),
+                    );
+                }
                 let was_current = state.current_topic() == name;
                 std::fs::remove_file(&fp).map_err(|e| (500, e.to_string()))?;
                 let mut current = state.current_topic();
@@ -322,9 +331,224 @@ fn route(
                 }
                 return Ok(json!({ "ok": true, "deleted": name, "current": current }));
             }
+            "/api/trash/restore" => {
+                let id = payload
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tp = state.trash_dir().join(format!("{id}.json"));
+                if id.is_empty() || !tp.exists() {
+                    return Err((404, "回收站项不存在".into()));
+                }
+                let (_, rec) = read_json_file(&tp).ok_or((500, "回收站记录损坏".into()))?;
+                let rtype = rec.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if rtype == "topic" {
+                    // 主题恢复：同名冲突自动改名
+                    let raw_name = rec
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|s| s.trim().chars().take(40).collect::<String>())
+                        .unwrap_or_default();
+                    if raw_name.is_empty() {
+                        return Err((400, "回收站记录缺少主题名".into()));
+                    }
+                    let mut name: String = raw_name
+                        .chars()
+                        .map(|c| match c {
+                            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                            _ => c,
+                        })
+                        .collect();
+                    if state.topics_dir().join(format!("{name}.json")).exists() {
+                        name = format!("{}-恢复-{:x}", name, now_ms() as u64 & 0xffff);
+                    }
+                    let data = rec.get("data").cloned().unwrap_or(json!({}));
+                    write_json_atomic(&state.topics_dir().join(format!("{name}.json")), &data)
+                        .map_err(|e| (500, e))?;
+                    state.set_current(&name);
+                    let _ = std::fs::remove_file(&tp);
+                    return Ok(json!({ "ok": true, "restored": name, "kind": "topic" }));
+                }
+                // 子树恢复：子树根挂回原父（原父不在则挂根），id 冲突的节点跳过
+                let topic = rec
+                    .get("topic")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let graph_path = state.graph_path_for(if topic.is_empty() { None } else { Some(&topic) });
+                if !graph_path.exists() {
+                    return Err((400, format!("原主题「{topic}」已不存在，无法恢复子树")));
+                }
+                let mut graph = read_json_file(&graph_path)
+                    .map(|(_, v)| v)
+                    .ok_or((500, "主题数据损坏".into()))?;
+                let restore_parent = rec
+                    .get("parentId")
+                    .and_then(|p| p.as_str())
+                    .filter(|p| find_node(&graph, p).is_some())
+                    .unwrap_or("root")
+                    .to_string();
+                let node_id = rec
+                    .get("nodeId")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let empty = vec![];
+                let rec_nodes = rec
+                    .get("nodes")
+                    .and_then(|n| n.as_array())
+                    .unwrap_or(&empty);
+                let mut restored = 0usize;
+                {
+                    let arr = graph
+                        .get_mut("nodes")
+                        .and_then(|n| n.as_array_mut())
+                        .ok_or((500, "图结构异常".into()))?;
+                    for n in rec_nodes {
+                        let nid = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        if arr
+                            .iter()
+                            .any(|g| g.get("id").and_then(|x| x.as_str()) == Some(nid))
+                        {
+                            continue; // id 冲突跳过
+                        }
+                        let mut node = n.clone();
+                        if nid == node_id {
+                            if let Some(o) = node.as_object_mut() {
+                                o.insert("parent".into(), json!(restore_parent));
+                            }
+                        }
+                        arr.push(node);
+                        restored += 1;
+                    }
+                }
+                if restored == 0 {
+                    return Err((400, "没有可恢复的节点（id 全部冲突）".into()));
+                }
+                graph["updatedAt"] = json!(now_iso());
+                write_json_atomic(&graph_path, &graph).map_err(|e| (500, e))?;
+                let _ = std::fs::remove_file(&tp);
+                let root_label = rec
+                    .get("rootLabel")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Ok(json!({
+                    "ok": true, "restored": root_label, "kind": "subtree",
+                    "topic": topic, "count": restored
+                }));
+            }
+            "/api/trash/purge" => {
+                let id = payload
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let dir = state.trash_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if id == "all" {
+                    let mut n = 0;
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            if e.file_name().to_string_lossy().ends_with(".json") {
+                                let _ = std::fs::remove_file(e.path());
+                                n += 1;
+                            }
+                        }
+                    }
+                    return Ok(json!({ "ok": true, "purged": "all", "count": n }));
+                }
+                let tp = dir.join(format!("{id}.json"));
+                if id.is_empty() || !tp.exists() {
+                    return Err((404, "回收站项不存在".into()));
+                }
+                std::fs::remove_file(&tp).map_err(|e| (500, e.to_string()))?;
+                return Ok(json!({ "ok": true, "purged": id }));
+            }
+            "/api/llm/probe" => {
+                let base_url = payload
+                    .get("baseUrl")
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("");
+                let api_key = payload
+                    .get("apiKey")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or("");
+                return Ok(crate::llm::probe(base_url, api_key));
+            }
+            "/api/graph/move" => {
+                let node_id = payload
+                    .get("nodeId")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let new_parent = payload
+                    .get("newParent")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if node_id.is_empty() || new_parent.is_empty() {
+                    return Err((400, "需要 nodeId 与 newParent".into()));
+                }
+                if node_id == "root" {
+                    return Err((400, "根节点不可移动".into()));
+                }
+                let _guard = state.write_lock.lock().unwrap();
+                let gp = state.current_graph_path();
+                let mut graph = read_json_file(&gp)
+                    .map(|(_, v)| v)
+                    .ok_or((404, "还没有主题".into()))?;
+                if find_node(&graph, &node_id).is_none() || find_node(&graph, &new_parent).is_none() {
+                    return Err((404, "节点不存在".into()));
+                }
+                // 防环：newParent 不能是 node_id 自己或其后代
+                let mut descendants: Vec<String> = vec![node_id.clone()];
+                let mut grown = true;
+                while grown {
+                    grown = false;
+                    for n in graph.get("nodes").and_then(|n| n.as_array()).unwrap_or(&vec![]) {
+                        let id = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        let parent = n.get("parent").and_then(|x| x.as_str()).unwrap_or("");
+                        if !id.is_empty()
+                            && !descendants.iter().any(|d| d == id)
+                            && descendants.iter().any(|d| d == parent)
+                        {
+                            descendants.push(id.to_string());
+                            grown = true;
+                        }
+                    }
+                }
+                if descendants.iter().any(|d| d == &new_parent) {
+                    return Err((400, "不能移动到自身或其子节点下".into()));
+                }
+                let cur_parent = find_node(&graph, &node_id)
+                    .and_then(|n| n.get("parent"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if cur_parent == new_parent {
+                    return Ok(json!({ "ok": true, "moved": false, "note": "已在该父节点下" }));
+                }
+                if let Some(n) = graph
+                    .get_mut("nodes")
+                    .and_then(|n| n.as_array_mut())
+                    .and_then(|arr| {
+                        arr.iter_mut().find(|n| {
+                            n.get("id").and_then(|x| x.as_str()) == Some(node_id.as_str())
+                        })
+                    })
+                {
+                    if let Some(o) = n.as_object_mut() {
+                        o.insert("parent".into(), json!(new_parent));
+                    }
+                }
+                graph["updatedAt"] = json!(now_iso());
+                write_json_atomic(&gp, &graph).map_err(|e| (500, e))?;
+                return Ok(json!({ "ok": true, "moved": true, "nodeId": node_id, "newParent": new_parent }));
+            }
             "/api/queue" => {
-                let mut item = payload;
-                if item.get("id").is_none() {
+                let mut item = payload;                if item.get("id").is_none() {
                     if let Some(obj) = item.as_object_mut() {
                         let id = format!(
                             "q_{:x}_{}",
@@ -402,6 +626,25 @@ fn route(
                     .to_string();
                 if node_id.is_empty() {
                     return Err((400, "nodeId 必填".into()));
+                }
+                // 删除前收集子树信息存入回收站（失败不阻塞删除）
+                {
+                    let gp = state.current_graph_path();
+                    if let Some((_, graph)) = read_json_file(&gp) {
+                        if let Some((nodes, root_label, parent_id, parent_label)) =
+                            subtree_records(&graph, &node_id)
+                        {
+                            let _ = trash_save(
+                                state,
+                                json!({
+                                    "type": "subtree", "topic": state.current_topic(),
+                                    "nodeId": node_id, "rootLabel": root_label,
+                                    "parentId": parent_id, "parentNodeLabel": parent_label,
+                                    "nodes": nodes, "deletedAt": now_iso()
+                                }),
+                            );
+                        }
+                    }
                 }
                 let removed = delete_subtree(state, &node_id)?;
                 return Ok(json!({ "ok": true, "removed": removed }));
