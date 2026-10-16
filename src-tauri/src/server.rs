@@ -197,6 +197,26 @@ fn route(
             "/api/trash" => {
                 return Ok(json!({ "ok": true, "items": trash_list(state) }));
             }
+            "/api/mcp/info" => {
+                // MCP 设置界面数据源：启动命令、客户端配置 JSON、工具清单（单一注册表）
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let tools: Vec<Value> = crate::mcp::TOOL_DEFS
+                    .iter()
+                    .map(|(name, desc)| json!({ "name": name, "description": desc }))
+                    .collect();
+                let config = json!({
+                    "mcpServers": { "stellatemind": { "command": exe, "args": ["--mcp"] } }
+                });
+                return Ok(json!({
+                    "ok": true,
+                    "command": exe,
+                    "args": ["--mcp"],
+                    "configJson": serde_json::to_string_pretty(&config).unwrap_or_default(),
+                    "tools": tools
+                }));
+            }
             "/api/agent-status" => {
                 let mut v = agent_status(state, port);
                 // 兜底模型开关：前端据此把「离线」细分为「未连接但有兜底」
@@ -476,6 +496,82 @@ fn route(
                     .and_then(|k| k.as_str())
                     .unwrap_or("");
                 return Ok(crate::llm::probe(base_url, api_key));
+            }
+            "/api/mcp/test" => {
+                // 自握手测试：拉起自身 --mcp 子进程做 initialize + tools/list，
+                // 返回协议版本与工具清单（对齐 SpriteSheetTool 的「测试连接」）
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => return Ok(json!({ "ok": false, "error": e.to_string() })),
+                };
+                let child = match std::process::Command::new(&exe)
+                    .arg("--mcp")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => return Ok(json!({ "ok": false, "error": e.to_string() })),
+                };
+                let mut child = child;
+                let init_req = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": { "name": "stellatemind-self-test", "version": "0" }
+                    }
+                });
+                let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = writeln!(stdin, "{init_req}");
+                    let _ = writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#);
+                    let _ = writeln!(stdin, "{list_req}");
+                    let _ = stdin.flush();
+                }
+                // 单 worker 简化握手读取：给子进程 3 秒，读它的 stdout
+                let started = std::time::Instant::now();
+                let mut protocol = String::new();
+                let mut tool_count = 0usize;
+                if let Some(stdout) = child.stdout.take() {
+                    use std::io::BufRead;
+                    let reader = std::io::BufReader::new(stdout);
+                    for line in reader.lines() {
+                        if started.elapsed() > std::time::Duration::from_secs(5) {
+                            break;
+                        }
+                        let Ok(line) = line else { break };
+                        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                            protocol = v
+                                .pointer("/result/protocolVersion")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                        }
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                            tool_count = v
+                                .pointer("/result/tools")
+                                .and_then(|x| x.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            break;
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if tool_count > 0 {
+                    return Ok(json!({
+                        "ok": true,
+                        "protocolVersion": protocol,
+                        "toolCount": tool_count,
+                        "message": format!("握手成功（协议 {protocol}），已注册 {tool_count} 个工具")
+                    }));
+                }
+                return Ok(json!({ "ok": false, "error": "握手未完成（未收到 tools/list 响应）" }));
             }
             "/api/graph/move" => {
                 let node_id = payload

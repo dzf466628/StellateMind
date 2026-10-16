@@ -6,6 +6,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 mod brainstorm;
 mod llm;
+mod mcp;
 mod server;
 mod store;
 mod tray;
@@ -21,6 +22,13 @@ fn server_port() -> u16 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // MCP headless 模式：StellateMind.exe --mcp（由 MCP 客户端按 mcpServers 配置拉起）
+    if std::env::args().any(|a| a == "--mcp") {
+        let data_dir = dirs_data_dir();
+        mcp::run_stdio(data_dir);
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -67,4 +75,19 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// 数据目录定位：GUI 与 MCP 模式共用（%APPDATA%/com.stellatemind.app）
+fn dirs_data_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("com.stellatemind.app");
+        }
+    }
+    // 非 Windows / 无 APPDATA 兜底：exe 同目录 ./data
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("data")))
+        .unwrap_or_else(|| PathBuf::from("data"))
 }

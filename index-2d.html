@@ -415,8 +415,31 @@
     <div class="setrow"><span>记住筛选状态（刷新不重置）</span><input type="checkbox" id="setRemember" style="width:17px;height:17px;accent-color:#7C3AED"></div>
     <div class="setrow"><span>回收站（删除的主题与分支）</span><button class="cm-btn" id="openTrash" style="padding:6px 14px">打开</button></div>
     <div class="setrow"><span>模型接入（Key 只存本机浏览器）</span><button class="cm-btn" id="openLlm" style="padding:6px 14px">管理</button></div>
-    <div class="su-status" style="margin-top:14px">tnfb · 数据与 AI 生成均在本地 NAS</div>
+    <div class="setrow"><span>MCP 接入（AI 工具直连读写看板）</span><button class="cm-btn" id="openMcp" style="padding:6px 14px">打开</button></div>
+    <div class="su-status" style="margin-top:14px">StellateMind · 数据与 AI 生成均在本地</div>
     <div class="cmodal-actions"><button class="cm-btn" id="setClose">关闭</button></div>
+  </div>
+</div>
+
+<div class="setupwrap" id="mcpWrap">
+  <div class="setupcard" style="width:min(520px,92vw)">
+    <div class="su-title">MCP 接入</div>
+    <div class="su-sub">让 Claude Desktop / Cursor / WorkBuddy 等 AI 工具直接读写脑暴看板</div>
+    <label class="su-label">启动命令（MCP 客户端按这个拉起本服务器）</label>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input type="text" id="mcpCmd" readonly style="flex:1;font-size:11.5px">
+      <button class="cm-btn" id="mcpCopyCmd" style="padding:6px 12px">复制</button>
+    </div>
+    <label class="su-label">客户端配置（粘贴到 mcpServers 配置里）</label>
+    <textarea id="mcpCfg" rows="6" readonly style="font-size:11px;font-family:monospace"></textarea>
+    <div style="display:flex;gap:8px;margin-top:6px">
+      <button class="cm-btn" id="mcpCopyCfg" style="padding:6px 12px">复制配置</button>
+      <button class="cm-btn" id="mcpTest" style="padding:6px 12px">测试连接</button>
+    </div>
+    <div class="su-status" id="mcpTestResult" style="margin-top:8px;min-height:16px"></div>
+    <label class="su-label">已注册工具</label>
+    <div id="mcpTools" style="font-size:11.5px;line-height:1.7;max-height:180px;overflow:auto;color:var(--muted,#9aa)">加载中…</div>
+    <div class="cmodal-actions"><button class="cm-btn" id="mcpClose">关闭</button></div>
   </div>
 </div>
 
@@ -1717,6 +1740,43 @@
       $('setWrap').classList.add('on');
     });
     $('setClose').addEventListener('click', function(){ $('setWrap').classList.remove('on'); });
+    // ---------- MCP 设置 ----------
+    $('openMcp').addEventListener('click', function(){
+      $('setWrap').classList.remove('on');
+      $('mcpWrap').classList.add('on');
+      var res = $('mcpTestResult');
+      res.textContent = '';
+      api('api/mcp/info').then(function(r){
+        var cmd = (r.command ? '"' + r.command + '"' : '') + ' --mcp';
+        $('mcpCmd').value = cmd;
+        $('mcpCfg').value = r.configJson || '';
+        $('mcpTools').innerHTML = (r.tools || []).map(function(t){
+          return '<div>• <b style="color:var(--text,#ddd)">' + esc(t.name) + '</b> —— ' + esc(t.description) + '</div>';
+        }).join('') || '（无工具）';
+      }).catch(function(e){
+        $('mcpTools').innerHTML = 'MCP 仅桌面版支持：' + esc((e && e.message) || '接口不可用');
+        $('mcpCmd').value = ''; $('mcpCfg').value = '';
+      });
+    });
+    $('mcpClose').addEventListener('click', function(){ $('mcpWrap').classList.remove('on'); });
+    $('mcpCopyCmd').addEventListener('click', function(){
+      copyText($('mcpCmd').value, '启动命令已复制');
+    });
+    $('mcpCopyCfg').addEventListener('click', function(){
+      copyText($('mcpCfg').value, '客户端配置已复制');
+    });
+    $('mcpTest').addEventListener('click', function(){
+      var btn = this, res = $('mcpTestResult');
+      if(btn.disabled) return;
+      btn.disabled = true; btn.textContent = '连接中…';
+      res.textContent = '正在握手 initialize（首次可能要多等几秒）…';
+      api('api/mcp/test', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' })
+        .then(function(r){
+          res.textContent = r.ok ? (r.message || '握手成功') : ('连接失败：' + (r.error || '未知原因'));
+        })
+        .catch(function(e){ res.textContent = '测试失败：' + ((e && e.message) || e); })
+        .then(function(){ btn.disabled = false; btn.textContent = '测试连接'; });
+    });
     $('setRemember').checked = localStorage.getItem('tnfb-vb-remember') === '1';
     $('setRemember').addEventListener('change', function(){
       localStorage.setItem('tnfb-vb-remember', this.checked ? '1' : '0');
