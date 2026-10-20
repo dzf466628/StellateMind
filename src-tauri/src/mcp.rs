@@ -41,6 +41,12 @@ pub const TOOL_DEFS: &[(&str, &str)] = &[
     ("generate_topic", "AI 整树生成新主题：主题名 + 层数(2-5) + 分层要求 + 发散度"),
     ("expand_node", "AI 展开某节点：自动避开已有子分支方向，生成 3 个新分支"),
     ("chat_edit", "AI 对话修改当前树：自然语言描述需求，返回 reply 与修改数"),
+    ("evaluate", "AI 全盘评估：一句话核心 + 四套最佳组合（最新颖/最协调/最落地/最跳跃）"),
+    ("set_structure", "切换主题结构（tree 发散树 / chain 线性递进），优先用已缓存版本"),
+    ("restructure", "AI 把现有内容重组为目标结构（tree / chain），会调用模型"),
+    ("delete_topic", "删除整个主题（先进回收站，可恢复）"),
+    ("list_trash", "列出回收站项目"),
+    ("restore_trash", "从回收站恢复主题或分支"),
 ];
 
 pub fn tool_schema(name: &str) -> Value {
@@ -115,6 +121,31 @@ pub fn tool_schema(name: &str) -> Value {
             }),
             &["message"],
         ),
+        "evaluate" => schema(
+            json!({
+                "topic": { "type": "string", "description": "主题名（默认当前主题）" },
+                "selected": { "type": "array", "description": "可选：用户已选节点 id 数组" }
+            }),
+            &[],
+        ),
+        "set_structure" | "restructure" => schema(
+            json!({
+                "structure": { "type": "string", "enum": ["tree", "chain"], "description": "目标结构" },
+                "topic": { "type": "string", "description": "主题名（默认当前主题）" },
+                "divergeLevel": { "type": "integer", "description": "重组时的发散度 0-100（默认 50）" },
+                "depth": { "type": "integer", "description": "重组时的层数 2-4（默认沿用现主题）" }
+            }),
+            &["structure"],
+        ),
+        "delete_topic" => schema(
+            json!({ "name": { "type": "string", "description": "要删除的主题名" } }),
+            &["name"],
+        ),
+        "list_trash" => schema(json!({}), &[]),
+        "restore_trash" => schema(
+            json!({ "id": { "type": "string", "description": "回收站项 id（先用 list_trash 获取）" } }),
+            &["id"],
+        ),
         _ => schema(json!({}), &[]),
     }
 }
@@ -146,6 +177,103 @@ pub fn client_config_json() -> String {
 // ---------------------------------------------------------------------------
 // 工具实现（headless，直接走 store/brainstorm）
 // ---------------------------------------------------------------------------
+
+/// 从回收站恢复：主题 → 写回 topics/；分支 → 挂回原父（id 冲突跳过）
+fn restore_trash(state: &Arc<AppState>, id: &str) -> Value {
+    if id.is_empty() {
+        return tool_err("id 必填（先用 list_trash 获取）");
+    }
+    let tp = match store::trash_path(state, id) {
+        Some(p) => p,
+        None => return tool_err("回收站项不存在"),
+    };
+    if !tp.exists() {
+        return tool_err("回收站项不存在");
+    }
+    let (_, rec) = match read_json_file(&tp) {
+        Some(v) => v,
+        None => return tool_err("回收站记录损坏"),
+    };
+    let rtype = rec.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if rtype == "topic" {
+        let raw = rec.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().chars().take(40).collect::<String>();
+        if raw.is_empty() {
+            return tool_err("回收站记录缺少主题名");
+        }
+        let mut name: String = raw
+            .chars()
+            .map(|c| match c {
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .collect();
+        if state.topics_dir().join(format!("{name}.json")).exists() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+                & 0xffff;
+            name = format!("{}-恢复-{:x}", name, stamp);
+        }
+        let data = rec.get("data").cloned().unwrap_or(json!({}));
+        if let Err(e) = write_json_atomic(&state.topics_dir().join(format!("{name}.json")), &data) {
+            return tool_err(&format!("写入失败: {e}"));
+        }
+        state.set_current(&name);
+        let _ = std::fs::remove_file(&tp);
+        return tool_text(json!({ "ok": true, "restored": name, "kind": "topic" }));
+    }
+    // 子树恢复
+    let topic = rec.get("topic").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let graph_path = state.graph_path_for(if topic.is_empty() { None } else { Some(&topic) });
+    if !graph_path.exists() {
+        return tool_err(&format!("原主题「{topic}」已不存在，无法恢复子树"));
+    }
+    let mut graph = match read_json_file(&graph_path) {
+        Some((_, v)) => v,
+        None => return tool_err("主题数据损坏"),
+    };
+    let restore_parent = rec
+        .get("parentId")
+        .and_then(|p| p.as_str())
+        .filter(|p| find_node(&graph, p).is_some())
+        .unwrap_or("root")
+        .to_string();
+    let node_id = rec.get("nodeId").and_then(|n| n.as_str()).unwrap_or("").to_string();
+    let empty = vec![];
+    let rec_nodes = rec.get("nodes").and_then(|n| n.as_array()).unwrap_or(&empty);
+    let mut restored = 0usize;
+    {
+        let arr = match graph.get_mut("nodes").and_then(|n| n.as_array_mut()) {
+            Some(a) => a,
+            None => return tool_err("图结构异常"),
+        };
+        for n in rec_nodes {
+            let nid = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            if arr.iter().any(|g| g.get("id").and_then(|x| x.as_str()) == Some(nid)) {
+                continue;
+            }
+            let mut node = n.clone();
+            if nid == node_id {
+                if let Some(o) = node.as_object_mut() {
+                    o.insert("parent".into(), json!(restore_parent));
+                }
+            }
+            arr.push(node);
+            restored += 1;
+        }
+    }
+    if restored == 0 {
+        return tool_err("没有可恢复的节点（id 全部冲突）");
+    }
+    graph["updatedAt"] = json!(now_iso());
+    if let Err(e) = write_json_atomic(&graph_path, &graph) {
+        return tool_err(&format!("写入失败: {e}"));
+    }
+    let _ = std::fs::remove_file(&tp);
+    let root_label = rec.get("rootLabel").and_then(|r| r.as_str()).unwrap_or("").to_string();
+    tool_text(json!({ "ok": true, "restored": root_label, "kind": "subtree", "topic": topic, "count": restored }))
+}
 
 fn tool_text(v: Value) -> Value {
     let text = match &v {
@@ -441,7 +569,7 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Value {
                 "requirement": args.get("requirement").cloned().unwrap_or(json!("")),
                 "divergeLevel": args.get("divergeLevel").cloned().unwrap_or(json!(50))
             });
-            match brainstorm::generate(state, &body) {
+            match brainstorm::generate(state, &body, true) {
                 Ok(v) => tool_text(v),
                 Err((_, e)) => tool_err(&e),
             }
@@ -453,16 +581,100 @@ fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Value {
                 "requirement": args.get("requirement").cloned().unwrap_or(json!("")),
                 "divergeLevel": args.get("divergeLevel").cloned().unwrap_or(json!(50))
             });
-            match brainstorm::generate(state, &body) {
+            match brainstorm::generate(state, &body, true) {
                 Ok(v) => tool_text(v),
                 Err((_, e)) => tool_err(&e),
             }
         }
         "chat_edit" => {
-            match brainstorm::chat(state, args) {
+            match brainstorm::chat(state, args, true) {
                 Ok(v) => tool_text(v),
                 Err((_, e)) => tool_err(&e),
             }
+        }
+        "evaluate" => match brainstorm::evaluate(state, args, true) {
+            Ok(v) => tool_text(v),
+            Err((_, e)) => tool_err(&e),
+        },
+        "set_structure" => {
+            let structure = args.get("structure").and_then(|s| s.as_str()).unwrap_or("");
+            if structure != "tree" && structure != "chain" {
+                return tool_err("structure 必须是 tree 或 chain");
+            }
+            let body = json!({
+                "mode": "switchstruct",
+                "structure": structure,
+                "topic": args.get("topic").cloned().unwrap_or(json!(""))
+            });
+            match brainstorm::generate(state, &body, true) {
+                Ok(v) => tool_text(v),
+                Err((_, e)) => tool_err(&e),
+            }
+        }
+        "restructure" => {
+            let structure = args.get("structure").and_then(|s| s.as_str()).unwrap_or("");
+            if structure != "tree" && structure != "chain" {
+                return tool_err("structure 必须是 tree 或 chain");
+            }
+            let body = json!({
+                "mode": "restructure",
+                "structure": structure,
+                "topic": args.get("topic").cloned().unwrap_or(json!("")),
+                "divergeLevel": args.get("divergeLevel").cloned().unwrap_or(json!(50)),
+                "depth": args.get("depth").cloned().unwrap_or(json!(3))
+            });
+            match brainstorm::generate(state, &body, true) {
+                Ok(v) => tool_text(v),
+                Err((_, e)) => tool_err(&e),
+            }
+        }
+        "delete_topic" => {
+            let name = sanitize_topic(args.get("name"));
+            if name.is_empty() {
+                return tool_err("name 必填");
+            }
+            let fp = state.topics_dir().join(format!("{name}.json"));
+            if !fp.exists() {
+                return tool_err(&format!("主题不存在: {name}"));
+            }
+            if let Some((_, data)) = read_json_file(&fp) {
+                let _ = store::trash_save(
+                    state,
+                    json!({ "type": "topic", "name": name, "data": data, "deletedAt": now_iso() }),
+                );
+            }
+            if let Err(e) = std::fs::remove_file(&fp) {
+                return tool_err(&format!("删除失败: {e}"));
+            }
+            let mut current = state.current_topic();
+            if current == name {
+                let mut rest: Vec<(String, String)> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(state.topics_dir()) {
+                    for e in rd.flatten() {
+                        let fname = e.file_name().to_string_lossy().to_string();
+                        if !fname.ends_with(".json") {
+                            continue;
+                        }
+                        let n = fname.trim_end_matches(".json").to_string();
+                        let updated = read_json_file(&state.topics_dir().join(&fname))
+                            .and_then(|(_, v)| v.get("updatedAt").and_then(|u| u.as_str()).map(String::from))
+                            .unwrap_or_default();
+                        rest.push((n, updated));
+                    }
+                }
+                rest.sort_by(|a, b| b.1.cmp(&a.1));
+                current = rest.first().map(|(n, _)| n.clone()).unwrap_or_default();
+                state.set_current(&current);
+            }
+            tool_text(json!({ "ok": true, "deleted": name, "current": current }))
+        }
+        "list_trash" => {
+            let items = trash_list(state);
+            tool_text(json!({ "ok": true, "count": items.len(), "items": items }))
+        }
+        "restore_trash" => {
+            let id = args.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            restore_trash(state, &id)
         }
         _ => tool_err(&format!("未知工具: {name}")),
     }
@@ -474,16 +686,8 @@ fn sanitize_topic(v: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
     };
-    let n: String = raw.trim().chars().take(40).collect();
-    if n.is_empty() {
-        return String::new();
-    }
-    n.chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => c,
-        })
-        .collect()
+    // 统一走 store 的实现，避免各处规则漂移
+    store::safe_topic_name(&raw)
 }
 
 fn next_node_id(nodes: &[Value]) -> String {
@@ -529,10 +733,24 @@ fn rpc_error(id: Option<Value>, code: i64, message: &str) -> String {
 
 /// headless MCP 主循环：stdin 逐行读，stdout 写响应。进程退出由客户端关闭 stdin 触发。
 pub fn run_stdio(data_dir: PathBuf) {
+    let started = std::time::Instant::now();
     std::fs::create_dir_all(&data_dir).ok();
     store::seed_if_empty(&data_dir);
     llm::seed_config(&data_dir);
     let state = Arc::new(AppState::new(data_dir));
+
+    // 会话标记：连上即置 open，看板据此立刻显示绿灯
+    store::write_session(&state, true, "mcp", 0);
+
+    // 常驻心跳：MCP 连上即让看板显示「AI 在线」（20 秒不刷新才失效，
+    // 主动退出另有 closed 标记，立刻转黄，不用等超时）
+    {
+        let hb_state = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            store::write_heartbeat(&hb_state, false, "mcp");
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+        });
+    }
 
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -581,4 +799,7 @@ pub fn run_stdio(data_dir: PathBuf) {
             out.flush().ok();
         }
     }
+
+    // 干净退出：长会话立刻转黄；短命进程（客户端逐次启动）不写墓碑，避免灯乱跳
+    store::write_session(&state, false, "mcp", started.elapsed().as_millis());
 }

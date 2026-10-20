@@ -2,7 +2,6 @@
 //   单实例 → 种子数据 → 启动本地 HTTP 服务 → 托盘 → 主窗口加载内嵌看板。
 use std::sync::OnceLock;
 use tauri::Manager;
-use tauri_plugin_autostart::MacosLauncher;
 
 mod brainstorm;
 mod llm;
@@ -29,11 +28,9 @@ pub fn run() {
         return;
     }
 
+    prepare_webview_compat();
+
     tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            None,
-        ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
@@ -42,6 +39,16 @@ pub fn run() {
             }
         }))
         .invoke_handler(tauri::generate_handler![server_port])
+        // 首帧画完再显示窗口：WebView2 在页面就绪前是白底，
+        // 直接 visible=true 会先闪一下黑屏白框。
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                if let Some(w) = webview.app_handle().get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        })
         .setup(|app| {
             // 数据目录：%APPDATA%/com.stellatemind.app
             let data_dir = app
@@ -53,6 +60,13 @@ pub fn run() {
             llm::seed_config(&data_dir);
 
             let state = std::sync::Arc::new(AppState::new(data_dir));
+            // 上次运行遗留的 pending 一定是死标记（进程已经重启过，没人会再来写回）：
+            // 不清掉的话节点会一直在闪，再点还被「正在等待 AI 生成」拦住。
+            // 网页版在启动时做同样的事（server.js 的 clearStalePending）。
+            let n = store::clear_stale_pending(&state, true);
+            if n > 0 {
+                println!("PENDING 启动清理 {n} 个残留标记");
+            }
             let port = server::start_server(std::sync::Arc::clone(&state))
                 .map_err(std::io::Error::other)?;
             let _ = SERVER_PORT.set(port);
@@ -62,7 +76,26 @@ pub fn run() {
             // 兜底大模型值守：无外部 AI 接入时自动消费生成队列
             llm::spawn_fallback(std::sync::Arc::clone(&state));
 
+            // 常驻进程不能只靠重启清 pending：外部 AI 中途掉线时，
+            // 定时把「没人能写回且已超时」的流光标记收掉（见 store::clear_stale_pending）
+            {
+                let janitor = std::sync::Arc::clone(&state);
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    store::clear_stale_pending(&janitor, false);
+                });
+            }
+
             tray::create(app.handle())?;
+
+            // 兜底：万一页面加载事件没触发，也不能永远不显示
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                if let Some(w) = handle.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            });
 
             Ok(())
         })
@@ -75,6 +108,14 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// WebView2 兼容模式判定（必须在 tauri::Builder 创建窗口之前跑）：
+/// 上一次启动没把页面画出来，就说明这台机器的 GPU 子进程起不来，改用 --in-process-gpu。
+fn prepare_webview_compat() {
+    let dir = dirs_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    store::prepare_webview_compat(&dir);
 }
 
 /// 数据目录定位：GUI 与 MCP 模式共用（%APPDATA%/com.stellatemind.app）

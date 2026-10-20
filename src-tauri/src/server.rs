@@ -34,9 +34,10 @@ fn json_response(code: u16, value: &Value) -> Response<std::io::Cursor<Vec<u8>>>
     resp
 }
 
-/// 绑定端口（3210 起步顺延 20 次），启动单 worker 串行处理；返回实际端口。
-/// 说明：tiny_http 0.12 多线程 accept 存在偶发请求解析错位（表现为随机 404），
-/// 本地低并发场景单线程串行最稳，且天然为写回提供互斥语义。
+/// 绑定端口（3210 起步顺延 20 次），单线程 accept、每请求一线程处理；返回实际端口。
+/// tiny_http 0.12 多线程同时 recv() 会偶发请求解析错位（随机 404），所以只让一个线程
+/// 调 recv()，拿到请求后交给独立线程处理——慢接口（内置模型生成、模型探测、MCP 自检）
+/// 不会再堵住 /api/progress、/api/graph 这类轮询请求。
 pub fn start_server(state: Arc<AppState>) -> Result<u16, String> {
     let mut port = 3210u16;
     let server = loop {
@@ -59,7 +60,9 @@ fn worker_loop(state: &Arc<AppState>, server: &Arc<Server>) {
             Ok(r) => r,
             Err(_) => continue,
         };
-        handle_request(state, request);
+        // 只有一个线程 recv()，处理并发化：读请求互不影响，写请求靠 state.write_lock 串行。
+        let st = Arc::clone(state);
+        std::thread::spawn(move || handle_request(&st, request));
     }
 }
 
@@ -82,6 +85,24 @@ fn handle_request(state: &Arc<AppState>, mut request: tiny_http::Request) {
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
 
+    // 来源校验：服务在 127.0.0.1 上且无鉴权，若再对任意 Origin 放行，
+    // 用户开着看板随便逛一个网页，那个网页就能 fetch 本机 API 改图、删主题。
+    // 浏览器跨域请求必带 Origin，curl / 外部 AI / MCP 不带 —— 按 Origin 拦误伤很小。
+    if let Some(origin) = request_origin(&request) {
+        if !origin_allowed(&origin) {
+            let _ = request.respond(json_response(
+                403,
+                &json!({ "ok": false, "error": "来源被拒绝：只接受本应用与本地客户端" }),
+            ));
+            return;
+        }
+        // 只有窗口里的页面会带这个 Origin：它开始发请求 = 页面真的渲染出来了，
+        // 于是撤掉「上次没画出页面」的标记（见 store::prepare_webview_compat）。
+        if origin.starts_with("http://tauri.localhost") || origin.starts_with("tauri://") {
+            mark_page_alive(state);
+        }
+    }
+
     if method == Method::Options {
         let mut resp = Response::empty(204);
         for h in cors_headers() {
@@ -97,6 +118,28 @@ fn handle_request(state: &Arc<AppState>, mut request: tiny_http::Request) {
         Err((c, e)) => (c, json!({ "ok": false, "error": e })),
     };
     let _ = request.respond(json_response(code, &value));
+}
+
+/// 取请求头里的 Origin（浏览器发起时一定有，命令行客户端没有）
+fn request_origin(request: &tiny_http::Request) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().trim().to_ascii_lowercase())
+}
+
+/// 允许的来源：本应用自己的 webview 协议、本地回环、以及 "null"（file:// 加载时）。
+/// 其余一律拒绝——浏览器里打开的任意第三方站点都不会命中这些前缀。
+fn origin_allowed(origin: &str) -> bool {
+    origin == "null"
+        || origin.starts_with("tauri://")
+        || origin.starts_with("http://tauri.localhost")
+        || origin.starts_with("https://tauri.localhost")
+        || origin.starts_with("http://localhost")
+        || origin.starts_with("https://localhost")
+        || origin.starts_with("http://127.0.0.1")
+        || origin.starts_with("http://[::1]")
 }
 
 fn route(
@@ -189,10 +232,22 @@ fn route(
                 }));
             }
             "/api/queue" => {
+                // 外部 AI 轮询取任务 = 活跃，刷新 http 心跳
+                write_heartbeat(state, false, "http");
+                // 单独记一笔「真的来拉队列了」：心跳证明不了它在轮询，
+                // 只连一次就收工的 AI 心跳同样新鲜，界面会一直误显示「AI 在线」。
+                crate::store::note_poll();
                 return Ok(json!({
                     "ok": true,
-                    "items": read_jsonl(&state.queue_path(), Some(200))
+                    "items": read_jsonl(&state.queue_path(), Some(200)),
+                    // 每次拉队列都顺手提醒一句：空 items 不是收工信号。
+                    // 有些 AI 会把「返回空」当成「任务做完了」，这行字就写在下一次
+                    // 它必然会读到的位置。
+                    "reminder": "items 为空 = 现在没活，不是结束。继续每 2~3 秒拉一次 /api/queue，直到用户说「停」。"
                 }));
+            }
+            "/api/progress" => {
+                return Ok(crate::brainstorm::progress_snapshot());
             }
             "/api/trash" => {
                 return Ok(json!({ "ok": true, "items": trash_list(state) }));
@@ -228,7 +283,18 @@ fn route(
                 }
                 return Ok(v);
             }
+            "/api/watch-prompt" => {
+                // 「派给子智能体」的完整任务书。多数 AI 宿主是回合制的，
+                // 自己守不住；正确解法是让宿主派个子智能体去守，但用户写不出那段话，
+                // 所以由看板生成，界面一键复制。
+                return Ok(json!({
+                    "ok": true,
+                    "prompt": crate::store::build_watch_prompt(port)
+                }));
+            }
             "/api/health" => {
+                // 外部 AI 的第一步就是探活：这本身就是「接上了」的信号
+                write_heartbeat(state, false, "http");
                 let gp = state.current_graph_path();
                 let (g_ok, node_count) = match read_json_file(&gp) {
                     Some((_, v)) => (
@@ -272,6 +338,8 @@ fn route(
                     .map(str::trim)
                     .unwrap_or("")
                     .to_string();
+                // 主题名直接拼文件名：必须先清洗，否则 ../ 或绝对路径会写到数据目录之外
+                let name = safe_topic_name(&name);
                 if name.is_empty() {
                     return Err((400, "name 必填".into()));
                 }
@@ -289,6 +357,8 @@ fn route(
                     .map(str::trim)
                     .unwrap_or("")
                     .to_string();
+                // 主题名直接拼文件名：必须先清洗，否则 ../ 或绝对路径会写到数据目录之外
+                let name = safe_topic_name(&name);
                 if name.is_empty() {
                     return Err((400, "name 必填".into()));
                 }
@@ -297,7 +367,11 @@ fn route(
                     return Err((409, "主题已存在".into()));
                 }
                 let graph = empty_graph(&name);
-                write_json_atomic(&fp, &graph).map_err(|e| (500, e))?;
+                {
+                    // 建主题文件前先拿写锁：与写回/清理线程串行
+                    let _guard = state.write_lock.lock().unwrap();
+                    write_json_atomic(&fp, &graph).map_err(|e| (500, e))?;
+                }
                 state.set_current(&name);
                 return Ok(json!({ "ok": true, "current": name, "graph": graph }));
             }
@@ -308,6 +382,8 @@ fn route(
                     .map(str::trim)
                     .unwrap_or("")
                     .to_string();
+                // 主题名直接拼文件名：必须先清洗，否则 ../ 或绝对路径会写到数据目录之外
+                let name = safe_topic_name(&name);
                 if name.is_empty() {
                     return Err((400, "name 必填".into()));
                 }
@@ -316,40 +392,44 @@ fn route(
                     return Err((404, "主题不存在".into()));
                 }
                 // 先入回收站（失败不阻塞删除）
-                if let Some((_, data)) = read_json_file(&fp) {
-                    let _ = trash_save(
-                        state,
-                        json!({ "type": "topic", "name": name, "data": data, "deletedAt": now_iso() }),
-                    );
-                }
-                let was_current = state.current_topic() == name;
-                std::fs::remove_file(&fp).map_err(|e| (500, e.to_string()))?;
-                let mut current = state.current_topic();
-                if was_current {
-                    // 删掉的是当前主题：切到最近更新的其他主题，没有则清空
-                    let mut rest: Vec<(String, String)> = Vec::new();
-                    if let Ok(rd) = std::fs::read_dir(state.topics_dir()) {
-                        for e in rd.flatten() {
-                            let fname = e.file_name().to_string_lossy().to_string();
-                            if !fname.ends_with(".json") {
-                                continue;
-                            }
-                            let n = fname.trim_end_matches(".json").to_string();
-                            let updated = read_json_file(&state.topics_dir().join(&fname))
-                                .and_then(|(_, v)| {
-                                    v.get("updatedAt")
-                                        .and_then(|u| u.as_str())
-                                        .map(String::from)
-                                })
-                                .unwrap_or_default();
-                            rest.push((n, updated));
-                        }
+                {
+                    // 与 patch / 写回串行：避免一边删文件、另一边刚读出来又写回去
+                    let _guard = state.write_lock.lock().unwrap();
+                    if let Some((_, data)) = read_json_file(&fp) {
+                        let _ = trash_save(
+                            state,
+                            json!({ "type": "topic", "name": name, "data": data, "deletedAt": now_iso() }),
+                        );
                     }
-                    rest.sort_by(|a, b| b.1.cmp(&a.1));
-                    current = rest.first().map(|(n, _)| n.clone()).unwrap_or_default();
-                    state.set_current(&current);
+                    let was_current = state.current_topic() == name;
+                    std::fs::remove_file(&fp).map_err(|e| (500, e.to_string()))?;
+                    let mut current = state.current_topic();
+                    if was_current {
+                        // 删掉的是当前主题：切到最近更新的其他主题，没有则清空
+                        let mut rest: Vec<(String, String)> = Vec::new();
+                        if let Ok(rd) = std::fs::read_dir(state.topics_dir()) {
+                            for e in rd.flatten() {
+                                let fname = e.file_name().to_string_lossy().to_string();
+                                if !fname.ends_with(".json") {
+                                    continue;
+                                }
+                                let n = fname.trim_end_matches(".json").to_string();
+                                let updated = read_json_file(&state.topics_dir().join(&fname))
+                                    .and_then(|(_, v)| {
+                                        v.get("updatedAt")
+                                            .and_then(|u| u.as_str())
+                                            .map(String::from)
+                                    })
+                                    .unwrap_or_default();
+                                rest.push((n, updated));
+                            }
+                        }
+                        rest.sort_by(|a, b| b.1.cmp(&a.1));
+                        current = rest.first().map(|(n, _)| n.clone()).unwrap_or_default();
+                        state.set_current(&current);
+                    }
+                    return Ok(json!({ "ok": true, "deleted": name, "current": current }));
                 }
-                return Ok(json!({ "ok": true, "deleted": name, "current": current }));
             }
             "/api/trash/restore" => {
                 let id = payload
@@ -357,8 +437,13 @@ fn route(
                     .and_then(|i| i.as_str())
                     .unwrap_or("")
                     .to_string();
-                let tp = state.trash_dir().join(format!("{id}.json"));
-                if id.is_empty() || !tp.exists() {
+                // 恢复会写主题文件并可能切 current：与 patch / 写回串行
+                let _guard = state.write_lock.lock().unwrap();
+                let tp = match trash_path(state, &id) {
+                    Some(p) => p,
+                    None => return Err((404, "回收站项不存在".into())),
+                };
+                if !tp.exists() {
                     return Err((404, "回收站项不存在".into()));
                 }
                 let (_, rec) = read_json_file(&tp).ok_or((500, "回收站记录损坏".into()))?;
@@ -373,13 +458,12 @@ fn route(
                     if raw_name.is_empty() {
                         return Err((400, "回收站记录缺少主题名".into()));
                     }
-                    let mut name: String = raw_name
-                        .chars()
-                        .map(|c| match c {
-                            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                            _ => c,
-                        })
-                        .collect();
+                    // 与 /api/topic 一致：回收站记录可能被手工改过，
+                    // 恢复时要重新走一遍文件名清洗，别把 CON / 结尾点 写进去
+                    let mut name = safe_topic_name(&raw_name);
+                    if name.is_empty() {
+                        return Err((400, "回收站记录的主题名不合法".into()));
+                    }
                     if state.topics_dir().join(format!("{name}.json")).exists() {
                         name = format!("{}-恢复-{:x}", name, now_ms() as u64 & 0xffff);
                     }
@@ -465,6 +549,7 @@ fn route(
                     .and_then(|i| i.as_str())
                     .unwrap_or("")
                     .to_string();
+                let _guard = state.write_lock.lock().unwrap();
                 let dir = state.trash_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 if id == "all" {
@@ -479,7 +564,10 @@ fn route(
                     }
                     return Ok(json!({ "ok": true, "purged": "all", "count": n }));
                 }
-                let tp = dir.join(format!("{id}.json"));
+                let tp = match trash_path(state, &id) {
+                    Some(p) => p,
+                    None => return Err((404, "回收站项不存在".into())),
+                };
                 if id.is_empty() || !tp.exists() {
                     return Err((404, "回收站项不存在".into()));
                 }
@@ -665,30 +753,141 @@ fn route(
                 return Ok(json!({ "ok": true, "item": item, "total": total, "id": id }));
             }
             "/api/queue/clear" => {
+                // 与 queue_consume / queue_remove 串行：清空的同时不能被写回线程写回一条旧的
+                let _guard = state.write_lock.lock().unwrap();
                 write_text_atomic(&state.queue_path(), "").map_err(|e| (500, e))?;
                 return Ok(json!({ "ok": true, "total": 0 }));
             }
             "/api/generate" => {
-                return crate::brainstorm::generate(state, &payload);
+                // 外部 AI 值守中：内置模型一律不参与，请求转投队列，
+                // 由外部 AI 取走后写回（整树重做也走 new-topic + replace）。
+                if external_present(state) {
+                    let mode = payload.get("mode").and_then(|m| m.as_str()).unwrap_or("");
+                    if mode == "expand" {
+                        return enqueue(
+                            state,
+                            "expand",
+                            &payload,
+                            &["nodeId", "label", "topic", "requirement", "diverge", "divergeLevel", "edited"],
+                            None,
+                        );
+                    }
+                    return enqueue(
+                        state,
+                        "new-topic",
+                        &payload,
+                        &["topic", "structure", "depth", "requirement", "divergeLevel"],
+                        Some(json!({ "replace": mode != "new", "mode": mode })),
+                    );
+                }
+                return crate::brainstorm::generate(state, &payload, false);
+            }
+            "/api/evaluate" => {
+                if external_present(state) {
+                    return enqueue(
+                        state,
+                        "evaluate",
+                        &payload,
+                        &["topic", "selected"],
+                        None,
+                    );
+                }
+                return crate::brainstorm::evaluate(state, &payload, false);
             }
             "/api/chat" => {
-                return crate::brainstorm::chat(state, &payload);
+                if external_present(state) {
+                    // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
+                    return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
+                }
+                return crate::brainstorm::chat(state, &payload, false);
             }
             "/api/queue/consume" => {
-                return queue_consume(state, &payload);
+                // 外部 AI 在活动：刷新 http 心跳，灯保持绿
+                write_heartbeat(state, false, "http");
+                crate::store::note_take();
+                return queue_consume(state, &payload, "http");
+            }
+            "/api/queue/done" => {
+                // 处理完成回执（chat / evaluate 这类不走 consume 的请求用）
+                write_heartbeat(state, false, "http");
+                crate::store::note_take();
+                let id = payload.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "requestId 必填".into()));
+                }
+                // 与 queue_consume 的出队段串行，避免两边同时重写 pending.jsonl
+                let _guard = state.write_lock.lock().unwrap();
+                let removed = queue_remove(state, id);
+                return Ok(json!({ "ok": true, "removed": removed }));
+            }
+            "/api/chat/reply" => {
+                // 外部 AI 对 chat 请求的回复：写回执 + 出队
+                write_heartbeat(state, false, "http");
+                crate::store::note_take();
+                let id = payload.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "requestId 必填".into()));
+                }
+                let reply = payload.get("reply").and_then(|x| x.as_str()).unwrap_or("");
+                let changes = payload.get("changes").and_then(|x| x.as_u64()).unwrap_or(0);
+                {
+                    // 回执文件是读-改-写，出队也在改 pending.jsonl：统一串行
+                    let _guard = state.write_lock.lock().unwrap();
+                    chat_result_put(state, id, reply, changes);
+                    let _ = queue_remove(state, id);
+                }
+                return Ok(json!({ "ok": true }));
+            }
+            "/api/chat/result" => {
+                // 前端轮询：拿到回复就返回，没到就 pending
+                let id = payload.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "requestId 必填".into()));
+                }
+                return Ok(match chat_result_get(state, id) {
+                    Some(v) => json!({ "ok": true, "ready": true, "result": v }),
+                    None => json!({ "ok": true, "ready": false }),
+                });
             }
             "/api/meta" => {
+                // 读-改-写整图：与兜底线程 / pending 清理线程串行，否则会互相覆盖
+                let _guard = state.write_lock.lock().unwrap();
                 let gp = state.current_graph_path();
                 let mut graph = match read_json_file(&gp) {
                     Some((_, v)) if v.is_object() => v,
                     _ => empty_graph(&state.current_topic()),
                 };
+                // evaluations 由外部 AI 直接写，结构与取值更复杂，单独规范化
+                let node_ids: Vec<String> = graph
+                    .get("nodes")
+                    .and_then(|n| n.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|n| n.get("id").and_then(|x| x.as_str()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rev = graph.get("contentRev").and_then(|r| r.as_u64()).unwrap_or(0);
+                let structure = graph
+                    .get("structure")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("tree")
+                    .to_string();
+
                 if let Some(obj) = payload.as_object() {
-                    if let Some(gobj) = graph.as_object_mut() {
-                        for (k, v) in obj {
-                            if k == "nodes" {
-                                continue;
+                    for (k, v) in obj {
+                        if k == "nodes" {
+                            continue;
+                        }
+                        if k == "evaluations" {
+                            let ev = sanitize_evaluation(v, &node_ids, rev, &structure)
+                                .map_err(|e| (400, e))?;
+                            if let Some(gobj) = graph.as_object_mut() {
+                                gobj.insert("evaluations".into(), ev);
                             }
+                            continue;
+                        }
+                        if let Some(gobj) = graph.as_object_mut() {
                             gobj.insert(k.clone(), v.clone());
                         }
                     }
@@ -753,7 +952,7 @@ fn route(
                     obj.entry("source".to_string())
                         .or_insert_with(|| json!("view"));
                 }
-                append_jsonl(&state.event_path(), &event).map_err(|e| (500, e))?;
+                append_event(state, &event).map_err(|e| (500, e))?;
                 let count = count_jsonl(&state.event_path());
                 return Ok(json!({ "ok": true, "event": event, "eventCount": count }));
             }
@@ -792,6 +991,36 @@ fn read_heartbeat_ts(state: &AppState) -> (u64, bool) {
     }
 }
 
+/// 把一次界面请求写成队列项，交给外部 AI 消费。
+/// 前端拿到 {queued:true} 后显示「等待外部 AI」，不再动用内置模型。
+fn enqueue(
+    state: &AppState,
+    kind: &str,
+    payload: &Value,
+    keys: &[&str],
+    extra: Option<Value>,
+) -> Result<Value, (u16, String)> {
+    let id = format!("q_{:x}_{}", now_ms() as u64, random_suffix());
+    let mut item = serde_json::Map::new();
+    item.insert("type".to_string(), json!(kind));
+    item.insert("id".to_string(), json!(id));
+    item.insert("ts".to_string(), json!(now_iso()));
+    item.insert("origin".to_string(), json!("ui"));
+    for k in keys {
+        if let Some(v) = payload.get(*k) {
+            item.insert((*k).to_string(), v.clone());
+        }
+    }
+    if let Some(Value::Object(ex)) = extra {
+        for (k, v) in ex {
+            item.insert(k, v);
+        }
+    }
+    append_jsonl(&state.queue_path(), &Value::Object(item)).map_err(|e| (500, e))?;
+    let total = count_jsonl(&state.queue_path());
+    Ok(json!({ "ok": true, "queued": true, "id": id, "queueLength": total }))
+}
+
 fn random_suffix() -> String {
     // 轻量随机：时间 + 地址熵，队列 id 唯一性足够（与 serve.js 的 Math.random 同级别）
     let t = std::time::SystemTime::now()
@@ -799,4 +1028,57 @@ fn random_suffix() -> String {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     format!("{:x}", t ^ (std::process::id() << 8))
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// 回归：慢接口（模型探测最长 20 秒）不能堵住轮询接口。
+    /// 以前是单 worker 串行，探活请求会把 /api/health 一起卡住。
+    #[test]
+    fn slow_request_does_not_block_health() {
+        let dir = std::env::temp_dir().join(format!("smt_conc_{}", now_ms()));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = Arc::new(AppState::new(dir.clone()));
+        let port = start_server(Arc::clone(&state)).expect("服务应能启动");
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 只 accept、不回包的端口：probe 会一直等到 20 秒超时
+        let silent = TcpListener::bind("127.0.0.1:0").expect("应能绑定本地端口");
+        let silent_port = silent.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((_conn, _)) = silent.accept() {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        });
+
+        let probe_url = format!("{base}/api/llm/probe");
+        let body = json!({
+            "baseUrl": format!("http://127.0.0.1:{silent_port}/v1"),
+            "apiKey": "probe-key"
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            let _ = reqwest::blocking::Client::new()
+                .post(&probe_url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send();
+        });
+
+        // 等 probe 真正进到处理线程里
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let t0 = std::time::Instant::now();
+        let resp = reqwest::blocking::get(format!("{base}/api/health")).expect("health 应可访问");
+        let elapsed = t0.elapsed();
+
+        assert!(resp.status().is_success());
+        assert!(
+            elapsed.as_millis() < 1_500,
+            "慢请求把 /api/health 堵住了：{elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

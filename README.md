@@ -1,153 +1,194 @@
 # StellateMind
 
-本地运行的 3D 神经球 / 2D 思维导图双视图头脑风暴看板，**给 AI 智能体使用的技能**。
+本地运行的 3D 神经球 / 2D 思维导图头脑风暴看板，**Windows 桌面应用**。
 
-设计前提：**生成器不在服务里。** 界面只负责表达意图与呈现结果，智能体负责生成内容——服务端不包含任何模型调用，不需要 API Key，也不联网。前端把"要展开什么"写进队列文件，智能体生成后写回图数据，前端轮询刷新。因此它的核心接口是**文件协议 + JSON API**，而不是界面操作。
+设计前提：**生成器不在应用里。** 界面负责表达意图与呈现结果，内容由接上的外部 AI 生成。桌面版另带一个可选的兜底模型，外部 AI 一接上就自动让路。数据全部留在本机，HTTP 服务只监听 `127.0.0.1`。
 
-配套的技能说明见 [SKILL.md](SKILL.md)（智能体入口）；本文件面向人，偏操作与接口。
+配套的技能说明见 [SKILL.md](SKILL.md)（给外部 AI 看）；本文件面向人，偏操作与接口。
+
+## 运行形态
+
+只有桌面版（Tauri 2 + WebView2）。窗口就是看板，同时在本机起一个 HTTP API 供外部 AI 读写。
+
+| 项 | 值 |
+| --- | --- |
+| 启动 | 双击 `StellateMind.exe` 或 `Start-StellateMind.bat` |
+| 数据目录 | `%APPDATA%\com.stellatemind.app` |
+| HTTP API | `http://127.0.0.1:3210`（被占用自动 +1，最多 20 次） |
+| 前端 | 构建时由 `build.rs` 从 `index.html` 复制到 `desktop-dist/` 并打进 exe |
+| MCP | `StellateMind.exe --mcp`（stdio，无窗口） |
+
+没有 Node 服务端，也不需要 Node 运行时。
 
 ## 目录结构
 
 ```
 StellateMind/
-├── SKILL.md            技能说明（智能体入口：什么时候用、怎么操作）
-├── index.html          3D 神经球主界面（WebGL + three.js）
-├── index-2d.html       2D SVG 降级版（无 WebGL 时使用）
-├── serve.js            本地 HTTP 服务（入队 / 读图 / 主题切换 / 静态资源，不调用模型）
-├── process-queue.js    写回脚本 —— 写回协议的唯一实现
-├── wait-job.js         值守探测：等队列有活，并把界面点亮成「生成中」
-├── export-md.js        把当前主题导出成 Markdown
-├── preflight.js        起飞前环境自检（只读，动手前先跑）
-├── test.js             回归测试（自启动服务，临时目录副本，110 项检查）
-├── scripts/            启动 / 停止 / 恢复 / 开机自启（PowerShell）
-├── vendor/three.min.js three.js 运行库（r150）
-└── 运行时数据：
-    ├── topics/<主题>.json  每个主题的图数据（唯一真相源）
-    ├── current.txt         当前活跃主题名
-    ├── exports/<主题>.md   导出的 Markdown
-    ├── pending.jsonl       生成请求队列（FIFO，每条带唯一 id）
-    ├── interactions.jsonl  交互事件日志
-    ├── agent.lock          写入锁（只有 process-queue.js 会创建）
-    └── agent.heartbeat     写入者心跳（busy 状态来源）
+├── SKILL.md                 外部 AI 的操作说明（技能入口）
+├── index.html               3D / 2D 看板前端（单文件，构建时打进 exe）
+├── vendor/three.min.js      three.js r150
+├── examples/demo-topic.json 首次启动的示例主题（编译期 include_str!）
+├── src-tauri/               Rust 应用：HTTP 服务 / 数据层 / 内置模型 / MCP / 托盘
+├── desktop-dist/            build.rs 生成的前端暂存目录（gitignore）
+├── scripts/watch-queue.py   值守用长轮询脚本（可选，外部 AI 用）
+├── Start-StellateMind.bat   启动器
+├── StellateMind.exe         可直接运行的构建产物
+└── 运行时数据（在 %APPDATA%\com.stellatemind.app）：
+    ├── topics/<主题>.json   每个主题的图数据（唯一真相源）
+    ├── current.txt          当前活跃主题名
+    ├── pending.jsonl        生成请求队列（FIFO，每条带唯一 id）
+    ├── interactions.jsonl   交互事件日志
+    ├── llm.json             兜底模型配置（含密钥，明文）
+    ├── agent.lock           写入锁
+    └── agent.heartbeat      写入者心跳（状态灯来源）
 ```
 
-数据是**多主题**的：一主题一文件，`current.txt` 记住当前在看哪个。没有 `current.txt` 时退回单主题 `graph.json`（兼容旧目录）。
+导出由界面直接下载（PNG / MD / 大纲 / JSON / CSV / OPML），不落到数据目录。
 
-## 启动
+数据是**多主题**的：一主题一文件，`current.txt` 记住当前在看哪个。首次启动会写入一个 9 节点的示例主题。
 
-```bash
-node serve.js
-# 默认 http://127.0.0.1:3210
-# 可选参数：--port 3210  --host 127.0.0.1  --dir <工作目录>  --topic <主题名>
-```
+## 启动与关闭
 
-浏览器打开 `http://127.0.0.1:3210` 即可。端口被占用时会自动 +1 递增（最多 20 次）。
+- 双击 `StellateMind.exe`。单实例：重复启动只会把已有窗口提到前台。
+- 点窗口关闭 = **隐藏到托盘**，HTTP 服务继续跑；托盘菜单「退出」才是真退出。
+- 端口从 3210 起，被占用自动顺延。实际端口以 `GET /api/health` 的 `port` 为准，不要硬编码。
 
-Windows 上也可以用脚本（自动停掉旧进程再起新的，并等到健康检查通过）：
+### 桌面版打不开 / 窗口一片白
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\start.ps1 -Force
-powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
-powershell -ExecutionPolicy Bypass -File scripts\resume.ps1          # 起服务 + 清理陈旧锁 + 报告状态
-powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1   # 注册开机自启（任务名 StellateMind）
-```
+窗口全白、界面一点都画不出来，是 **WebView2 的 GPU 子进程起不来**：浏览器进程会打一行
+`FATAL:...gpu_data_manager_impl_private.cc:427] GPU process isn't usable. Goodbye.` 然后直接退出。
+常见诱因是远程控制软件的虚拟显示驱动（例如向日葵的 `OrayIddDriver Device`）。
 
-脚本都用 `$PSScriptRoot` / `%~dp0` 定位目录，因此**整个文件夹改名或换成符号链接都不会失效**。
+程序会自己认这个故障：启动时先立一个 `webview.compat` 标记，页面真的画出第一帧后就把标记删掉；
+进程在初始化阶段就没了，标记会留下，**下一次启动自动改用 `--in-process-gpu`**，之后一直保持。
 
-静态文件服务只放行 `index.html`、`index-2d.html` 与 `vendor/*`，其余路径一律 404——主题数据、队列文件、锁文件、`current.txt` 与源码都不能通过静态路径下载，只能走下面的 API。
+- 想手动清掉记录：删 `%APPDATA%\com.stellatemind.app\webview.compat` 后重启。
+- 想根治：设备管理器 → 显示适配器 → 禁用虚拟显示设备，或更新显卡驱动。
 
-## 环境自检
+### AI 显示在线，但点了按钮没反应
 
-```bash
-node preflight.js --dir <工作目录>          # --port 可指定要探测的服务端口，默认 3210
-```
+最常见的情况：把连接命令粘给某个 AI 后，它探了个活、看了一眼队列，回了句「我准备好了」就收工。
+心跳因此新鲜几十秒，状态灯是绿的，可你再点按钮进的队列没人取——**看着在线，实际不会动**。
 
-动手前先跑一次，**只读、不改任何文件**。退出码 `0` 就绪，`1` 有阻塞项。它检查：工作目录可写（整套协议的前提）、`current.txt` 指向的主题是否存在、主题数据健康（根节点唯一、无孤儿节点、无空 label）、队列内容、`pending` 标记与队列是否自洽（可查出"界面永远显示生成中"的卡死）、有无他人持锁、界面当前状态、`process-queue.js` 是否可用，以及**服务是否在跑并且指向的是不是本目录**。
+光靠提示词管不住，所以软件自己也判定：
 
-最后一项尤其重要：端口上跑着的服务如果指向另一个目录，写回本目录用户在界面上看不到——自检会直接把它判为阻塞并给出修复命令。
+- `/api/queue` 每次被拉取都会单独打点，写回动作另记一次。
+- 心跳新鲜、队列里压着活、却十几秒没人来拉 → `stalled: true`。
+- 状态灯从绿变**橙色「AI 没在取任务 · 待办 N」**，并每 60 秒提醒一次；点状态灯可以复制**催办指令**。
+- 点按钮提交请求时，如果检测到外部 AI 已不在轮询，提示语会直接换成催办指引。
 
-## 测试
+判定阈值：12 秒没拉队列算断了轮询；取走一条后 90 秒内的沉默算正常生成，不误报。
 
-```bash
-node test.js
-```
+### 值守：为什么必须交给子智能体
 
-测试会把所需文件复制到系统临时目录再跑，**源码目录全程只读**：结束时自动删除副本，并逐字节校验主题文件、`current.txt`、`pending.jsonl`、`interactions.jsonl` 未被改动。覆盖语法、服务与静态白名单、主题数据完整性、聚焦布局逐节点投影、交互 API 往返、写回脚本端到端闭环与协议校验、多主题与工具链（导出 / 值守 / patch 守卫 / 覆盖保护）、环境自检跨目录判定、数据隔离，共 9 组 110 项。无需手动起服。
+对话式 AI 是**回合制**的：回完一句话，这一轮就结束了，循环跟着停。「查一次就回『队列是空的』」
+多半不是它不听话，是宿主压根不给它常驻。所以看板不只提醒，还把值守做成可交付的东西：
 
-## 写回协议（智能体的标准动作）
+- `scripts/watch-queue.py`：一次调用等 85 秒的长轮询，有活就打印 `JOB {json}`。
+- `GET /api/watch-prompt`：返回一段现成的子智能体任务书（循环命令 + 四种 type 的写回格式 + 数据约束）。
+- 界面右上角点状态灯 → **「复制值守子智能体指令」**，一键拿到上面那段。
+- 脚本的 `--tag` 每轮换个数字：不少宿主有「重复调用」检测，参数完全一样会被判成空转而打断。
 
-```bash
-node process-queue.js <result.json> [--dir <工作目录>] [--topic <主题名>] [--no-lock]
-node process-queue.js - --dir <工作目录>      # 从 stdin 读 JSON，省掉落盘临时文件
-```
+## 数据与写回协议
 
-`result.json` 格式：
+外部 AI 通过 HTTP 写回，`requestId` 是幂等的关键：
 
-```json
+```http
+POST /api/queue/consume
 {"requestId":"q_xxx","type":"expand","nodeId":"b1","branches":[{"label":"新分支","detail":"说明"}]}
-{"requestId":"q_xxx","type":"new-topic","topic":"新主题","branches":[{"label":"一级","detail":"..","children":[{"label":"二级","detail":".."}]}]}
 ```
 
-`requestId` 取 `POST /api/queue` 返回值里的 `item.id`（或直接读 `pending.jsonl`）。**带上它才能幂等**：重复执行不会重复生成，已被别人处理过的请求会直接跳过（打印 `SKIP`，退出码 0）。
-
-固定流程（顺序不可省）：
-
-```
-解析参数 → 上锁 → 打 busy 心跳 → 定位主题 → 读图 → 校验 → 追加节点
-        → 单根校验 → 原子写回 topics/<主题>.json → 按 requestId 幂等出队 → 写心跳/释放锁
+```http
+POST /api/queue/consume
+{"requestId":"q_xxx","type":"new-topic","topic":"新主题",
+ "branches":[{"label":"一级","detail":"..","children":[{"label":"二级","detail":".."}]}]}
 ```
 
 要点：
 
-- `--dir` 指定工作目录，默认脚本所在目录；与 `serve.js --dir` 对齐。
-- `--topic` 指定目标主题，默认读 `current.txt`；`new-topic` 的目标由 result 里的 `topic` 决定，写完会把 `current.txt` 切过去。
-- **覆盖保护**：`new-topic` 遇到已存在且非空的主题会拒绝执行（`replace` 关键字会出现在错误里）。整块重做需显式 `"replace":true`。
-- 活跃写入者持锁时脚本会拒绝执行（退出码 3）。确认对方已死可删除 `agent.lock`，或用 `--no-lock`。
-- 退出码：`0` 成功 / `1` 失败 / `2` 用法错误 / `3` 已有写入者持锁。
-- 校验规则：`label` 必填非空（超过 40 字截断），缺 `label` 的分支被跳过；`detail` 截断 120 字；`expand` 的目标节点必须存在；写盘前必须恰好一个根节点，否则中止且不写盘。
+- `requestId` 取 `GET /api/queue` 返回的 `items[].id`。重复执行不会重复生成，已被别人处理过会返回 `skip:true`。
+- `added:0` = 给的分支全部与已有子节点重名。不算失败，请求已出队。
+- 报错里带「该请求已出队」= 目标节点/主题在生成期间被删了，服务端已移出队列，别重发。
+- **覆盖保护**：`new-topic` 遇到已存在且非空的主题会 409；整块重做要显式 `"replace":true`。
+- 校验：`label` 必填非空（超 40 字截断），`detail` 截断 120 字，写盘前必须恰好一个根节点。
 - 写入使用「临时文件 + rename」原子替换，中断不会留下半截 JSON。
-- 队列里没有匹配请求时不会误删别人的请求（历史无 id 的数据按 type + 目标退化为精确匹配一条）。
+- 评估结果先 `POST /api/meta {evaluations}`，再 `POST /api/queue/done {requestId}`。
+- 不认识的 type 也要 `POST /api/queue/done` 出队，别堵住队列。
 
-**锁只由这个脚本管理。** 服务端没有加锁接口，智能体也不该自己去加锁——旧版那套「HTTP 加锁 → 生成 → 写回 → 解锁」已删除，否则脚本会把上一轮遗留的锁当成"有别的写入者"而拒绝工作。
+## 自检
 
-## 值守与导出
+没有独立的自检脚本，两条接口就够：
 
 ```bash
-node wait-job.js --dir <工作目录> --max-wait 60   # 有活打印 JOB + 任务 JSON，没活打印 IDLE
-node export-md.js --dir <工作目录>                # 导出当前主题到 exports/<主题>.md
-node export-md.js --topic <主题名> --out <路径>   # 也可指定主题与输出路径
+curl -s http://127.0.0.1:3210/api/health
+# ok / port / workDir / topicsDir / current / nodeCount / queueCount / model / generating
+curl -s http://127.0.0.1:3210/api/agent-status
+# status(offline|online|busy) / polling / stalled / queueLength / connectCommand
 ```
 
-用户在界面上点「让 AI 展开」只会把请求写进队列，**不会叫醒智能体**。值守脚本负责盯队列：每 3 秒写一次心跳（界面显示「在线」），一旦发现任务就先把心跳置为 `busy`（界面转「生成中」）并交棒，然后由智能体生成内容、交给 `process-queue.js` 写回——脚本结束时会复位成非 busy。
+## 构建与测试
 
-`busy` 标记最长保鲜 120 秒后自动失效，因此智能体中途崩掉也不会让状态灯永久卡在「生成中」。
+```powershell
+cargo build --release --manifest-path src-tauri\Cargo.toml
+# 产物：src-tauri\target\release\StellateMind.exe，复制到根目录即可分发
+cargo test --manifest-path src-tauri\Cargo.toml
+```
+
+`build.rs` 每次构建都会把 `index.html`、`vendor/three.min.js`、`StellateMind.png` 刷进
+`desktop-dist/`，所以改了前端必须重新构建，光改 `index.html` 不会影响已经在跑的 exe。
+
+Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单根校验、评估结果规范化、
+轮询判定（只探活不取任务 / 长生成不误报）、值守任务书自洽性。
 
 ## 操作说明
 
 - 左键节点：聚焦该节点邻域（3D）/ 折叠展开（2D）
-- 右键节点：菜单（收藏、AI 展开、编辑、删除）
-- 拖拽：旋转视角（3D）/ 平移（2D）
+- 右键节点：菜单（收藏、AI 展开、编辑、删除、移动）
+- 拖拽：旋转视角（3D）/ 平移或摆放节点（2D）
 - 滚轮：缩放
-- 顶部滑块：调整思维发散度（0-100），会被写进队列请求供智能体参考
-- 右上角切换：神经球 / 导图 两种视图
-- 状态灯：离线 / 在线 / 生成中（读 `agent.heartbeat` 与 `agent.lock`，前端只读）
+- 顶部滑块：调整思维发散度（0-100），会写进队列请求供 AI 参考
+- 右上角：神经球 / 导图切换、亮色模式、设置、导出
+- 左上角标题：主题下拉（列出全部主题 + 节点数 + 时间），点一下即切换
+- 状态灯：生成中 / AI 在线 / 内置模型就绪 / 未连接 / 没在取任务
 
 ## API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/graph` | 读当前主题的图 + mtime + 队列/事件计数（前端轮询此接口） |
-| POST | `/api/graph/patch` | 改节点。**不存在的 nodeId 默认 404**，需新建要显式传 `patch.create=true`；新建时校验 parent 存在（400）、拒绝第二个根（409）、label 非空（400） |
-| POST | `/api/graph/delete` | 删除节点及其子树（`root` 不可删） |
-| GET | `/api/queue` | 读生成请求队列（智能体可从这里取活） |
-| POST | `/api/queue` | 追加生成请求（自动补唯一 `id`，响应里返回该 `item`） |
+| GET | `/api/graph` | 读当前主题的图 + mtime + 队列/事件计数 |
+| POST | `/api/graph/patch` | 改节点。不存在的 nodeId 默认为 404，新建要显式 `patch.create=true` |
+| POST | `/api/graph/delete` | 删除节点及子树（`root` 不可删，先存回收站） |
+| POST | `/api/graph/move` | 移动节点到新父节点（防环） |
+| GET | `/api/queue` | 读生成请求队列（AI 从这里取活） |
+| POST | `/api/queue` | 追加生成请求 |
+| POST | `/api/queue/consume` | 写回并幂等出队（expand / new-topic） |
+| POST | `/api/queue/done` | 只出队不写内容（evaluate / 未知 type） |
 | POST | `/api/queue/clear` | 清空队列 |
-| POST | `/api/meta` | 写发散度等元数据（不能覆盖 `nodes`） |
+| POST | `/api/generate` | 整树生成 / 展开；外部 AI 在场时自动转为入队 |
+| POST | `/api/evaluate` | 四维评估；外部 AI 在场时转为入队 |
+| POST | `/api/chat` | 对话改图；外部 AI 在场时转为入队 |
+| POST | `/api/chat/reply` | 外部 AI 写回对话回执 |
+| POST | `/api/meta` | 写发散度、评估结果等元数据（不能覆盖 `nodes`） |
 | POST | `/api/event` | 追加交互事件 |
-| GET | `/api/topics` | 列出全部主题（名称、节点数、修改时间）与当前主题 |
-| POST | `/api/topic` | 切换当前主题（写 `current.txt`），主题不存在则 404 |
-| POST | `/api/topic/new` | 新建空主题并切过去；同名已存在返回 409 |
-| GET | `/api/agent-status` | 在线 / 忙 / 离线（依据 `agent.heartbeat` 与 `agent.lock` 的时间窗，只读） |
-| GET | `/api/health` | 端口、工作目录、当前主题、图与队列状态 |
+| GET | `/api/topics` | 列出全部主题与当前主题 |
+| POST | `/api/topic` | 切换当前主题 |
+| POST | `/api/topic/new` | 新建空主题并切过去 |
+| POST | `/api/topic/delete` | 删除主题（进回收站） |
+| GET | `/api/trash` | 回收站列表 |
+| POST | `/api/trash/restore` | 恢复主题或分支 |
+| POST | `/api/trash/purge` | 清空回收站 |
+| GET | `/api/agent-status` | 在线 / 忙 / 离线 / 是否在取任务 / 连接命令 |
+| GET | `/api/health` | 端口、数据目录、当前主题、图与队列状态 |
+| GET | `/api/progress` | 内置模型生成进度 |
+| GET | `/api/watch-prompt` | 子智能体值守任务书 |
+| POST | `/api/heartbeat` | 只影响状态灯的心跳写口 |
+| GET | `/api/mcp/info` | MCP 启动命令、客户端配置、工具清单 |
+| POST | `/api/mcp/test` | 冒烟测试 MCP 进程 |
+| POST | `/api/llm/probe` | 探测模型供应商（无状态转发，不落盘） |
 
-已删除的接口：`GET /api/llmconfig`、`POST /api/llmconfig`（内置模型轮询早已移除，配置里含明文密钥却能被静态下载）、`GET /api/version`（无调用方）、`POST /api/lock`（与写回脚本的锁冲突）。
+## 已知限制
+
+- 内置模型同一时刻只跑一个生成任务，第二个请求会收到 429；生成期间其他 API 不受影响，
+  进度轮询正常刷新。
+- 仅 Windows（依赖 WebView2）。
+- API 没有鉴权，只靠绑定 `127.0.0.1` 隔离；不要把监听地址改成 `0.0.0.0`。

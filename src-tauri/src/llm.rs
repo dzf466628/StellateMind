@@ -9,8 +9,9 @@
 //   { "enabled": true, "baseUrl": "https://api.agnes-ai.cn/v1",
 //     "apiKey": "sk-...", "model": "agnes-3.0-flash" }
 use crate::store::{
-    append_jsonl, clean_text, now_iso, queue_consume, read_json_file, write_heartbeat,
-    write_text_atomic, AppState, GENERATING, MAX_LABEL_CHARS,
+    append_event, chat_result_put, clean_text, external_present, now_iso, queue_consume,
+    queue_remove, read_json_file, write_heartbeat, write_text_atomic, AppState, GENERATING,
+    MAX_LABEL_CHARS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -140,8 +141,9 @@ pub fn spawn_fallback(state: Arc<AppState>) {
             continue;
         };
 
-        // 外部 AI 正在忙（busy 心跳新鲜且来源不是自己）→ 让路
-        if external_busy(&state) {
+        // 外部 AI 接上看板（MCP/HTTP 值守通道在场）→ 内置模型完全让路：
+        // 不抢队列、不调模型、不写心跳。兜底只在没人值守时才干活。
+        if external_present(&state) {
             std::thread::sleep(Duration::from_millis(POLL_MS));
             continue;
         }
@@ -169,36 +171,14 @@ pub fn spawn_fallback(state: Arc<AppState>) {
                 }
             }
             None => {
-                write_heartbeat(&state, false, FALLBACK_SOURCE);
+                // 空闲时也只在没人值守时才写心跳，免得把外部刚写的「在线」冲掉
+                if !external_present(&state) {
+                    write_heartbeat(&state, false, FALLBACK_SOURCE);
+                }
                 std::thread::sleep(Duration::from_millis(POLL_MS));
             }
         }
     });
-}
-
-fn external_busy(state: &AppState) -> bool {
-    match std::fs::read_to_string(state.heartbeat_path()) {
-        Ok(t) => match serde_json::from_str::<Value>(&t) {
-            Ok(v) => {
-                let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0) as u128;
-                let busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
-                let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
-                let fresh = ts > 0
-                    && now_iso_age_ms(ts) < 120_000;
-                busy && fresh && source != FALLBACK_SOURCE
-            }
-            Err(_) => false,
-        },
-        Err(_) => false,
-    }
-}
-
-fn now_iso_age_ms(ts_ms: u128) -> u128 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    now.saturating_sub(ts_ms)
 }
 
 fn read_queue_head(state: &AppState) -> Option<Value> {
@@ -208,10 +188,20 @@ fn read_queue_head(state: &AppState) -> Option<Value> {
 }
 
 fn log_error(state: &AppState, message: &str) {
-    let _ = append_jsonl(
-        &state.event_path(),
+    let _ = append_event(
+        state,
         &json!({ "ts": now_iso(), "source": FALLBACK_SOURCE, "type": "error", "message": message }),
     );
+}
+
+/// 400/404/409 这类错误重试多少次结果都一样：留在队首会把后面的请求全堵死。
+fn is_permanent(code: u16) -> bool {
+    matches!(code, 400 | 404 | 409)
+}
+
+fn remove_job(state: &AppState, request_id: &str) -> bool {
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    queue_remove(state, request_id)
 }
 
 fn generate_and_consume(
@@ -219,45 +209,81 @@ fn generate_and_consume(
     cfg: &LlmConfig,
     job: &Value,
 ) -> Result<(), String> {
-    let job_type = job.get("type").and_then(|t| t.as_str()).unwrap_or("");
-    if job_type != "expand" && job_type != "expand_request" {
-        // 只处理展开类请求；其他类型留给外部 AI / 人工
-        return Err(format!("跳过不支持的队列类型: {job_type}（不消费，留给外部处理）"));
+    // 二次确认：从「读到队列头」到「真正调模型」之间，外部 AI 可能刚刚接上。
+    // 外部模型优先级最高，此时立刻放弃，不烧 token、不产出内容，也不记为错误。
+    if external_present(state) {
+        return Ok(());
     }
+    let job_type = job.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let request_id = job.get("id").and_then(|i| i.as_str()).unwrap_or("");
+    if request_id.is_empty() {
+        return Err("队列项缺少 id（无法幂等出队），跳过".into());
+    }
+
+    // 四种 type 都要有人处理：只做 expand 的话，队首来一条 new-topic
+    // 就会永久堵住，后面的 expand 一条也做不了。
+    match job_type {
+        "expand" | "expand_request" => expand_job(state, cfg, job, request_id),
+        "new-topic" => topic_job(state, job, request_id),
+        "chat" => chat_job(state, job, request_id),
+        "evaluate" => evaluate_job(state, job, request_id),
+        other => {
+            let removed = remove_job(state, request_id);
+            Err(format!(
+                "跳过不支持的队列类型: {other}（{}）",
+                if removed { "已出队" } else { "出队失败" }
+            ))
+        }
+    }
+}
+
+/// expand：围绕一个节点生成新分支，写回并出队。
+fn expand_job(
+    state: &Arc<AppState>,
+    cfg: &LlmConfig,
+    job: &Value,
+    request_id: &str,
+) -> Result<(), String> {
     let node_id = job
         .get("nodeId")
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
     if node_id.is_empty() {
-        return Err("队列项缺少 nodeId".into());
-    }
-    let request_id = job
-        .get("id")
-        .and_then(|i| i.as_str())
-        .unwrap_or("")
-        .to_string();
-    if request_id.is_empty() {
-        return Err("队列项缺少 id（无法幂等出队），跳过".into());
+        let _ = remove_job(state, request_id);
+        return Err("队列项缺少 nodeId（已出队）".into());
     }
     let diverge_level = job
         .get("divergeLevel")
         .and_then(|d| d.as_u64())
         .unwrap_or(50);
 
-    // 目标节点上下文：当前主题图
-    let graph = read_json_file(&state.current_graph_path())
-        .map(|(_, v)| v)
-        .ok_or("当前主题图不可读")?;
-    let nodes = graph
-        .get("nodes")
-        .and_then(|n| n.as_array())
-        .ok_or("图结构异常")?;
-    let target = nodes
+    // 目标节点上下文：当前主题图。图不可读 / 节点已删都出队，
+    // 否则这条会一直堵在队首，后面全是重试也不会变的失败。
+    let graph = match read_json_file(&state.current_graph_path()) {
+        Some((_, v)) => v,
+        None => {
+            let _ = remove_job(state, request_id);
+            return Err("当前主题图不可读（该请求已出队）".into());
+        }
+    };
+    let nodes = match graph.get("nodes").and_then(|n| n.as_array()) {
+        Some(n) => n,
+        None => {
+            let _ = remove_job(state, request_id);
+            return Err("图结构异常（该请求已出队）".into());
+        }
+    };
+    let target = match nodes
         .iter()
         .find(|n| n.get("id").and_then(|x| x.as_str()) == Some(node_id.as_str()))
-        .ok_or(format!("目标节点不存在: {node_id}"))?
-        .clone();
+    {
+        Some(t) => t.clone(),
+        None => {
+            let _ = remove_job(state, request_id);
+            return Err(format!("目标节点不存在: {node_id}（已出队）"));
+        }
+    };
     let target_label = target.get("label").and_then(|l| l.as_str()).unwrap_or("");
     let target_detail = target.get("detail").and_then(|l| l.as_str()).unwrap_or("");
     let topic = graph.get("topic").and_then(|t| t.as_str()).unwrap_or("头脑风暴");
@@ -302,9 +328,9 @@ fn generate_and_consume(
         "branches": branches,
         "generatedBy": "agnes-fallback"
     });
-    let outcome = queue_consume(state, &result).map_err(|(_, e)| e)?;
-    let _ = append_jsonl(
-        &state.event_path(),
+    let outcome = queue_consume(state, &result, FALLBACK_SOURCE).map_err(|(_, e)| e)?;
+    let _ = append_event(
+        state,
         &json!({
             "ts": now_iso(), "source": FALLBACK_SOURCE, "type": "generated",
             "nodeId": node_id, "requestId": request_id,
@@ -312,6 +338,91 @@ fn generate_and_consume(
         }),
     );
     Ok(())
+}
+
+/// new-topic（含 regen / restructure / switchstruct）：整树生成或结构重组。
+/// 复用 brainstorm 的同步生成逻辑，不再自己拼一套 prompt。
+fn topic_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<(), String> {
+    let mut body = job.clone();
+    let mode = job.get("mode").and_then(|m| m.as_str()).unwrap_or("new");
+    let mode = match mode {
+        "regen" | "restructure" | "switchstruct" => mode,
+        _ => "new",
+    };
+    body["mode"] = json!(mode);
+    if mode != "new" && body.get("structure").and_then(|s| s.as_str()).is_none() {
+        // regen 的默认结构是 chain，缺字段会把发散树重生成成链；用当前主题的真实结构兜底
+        let structure = read_json_file(&state.current_graph_path())
+            .and_then(|(_, g)| g.get("structure").and_then(|s| s.as_str()).map(String::from))
+            .unwrap_or_else(|| "tree".into());
+        body["structure"] = json!(structure);
+    }
+    if body.get("topic").and_then(|t| t.as_str()).unwrap_or("").is_empty() {
+        body["topic"] = json!(state.current_topic());
+    }
+
+    match crate::brainstorm::generate(state, &body, true) {
+        Ok(v) => {
+            let removed = remove_job(state, request_id);
+            let _ = append_event(
+                state,
+                &json!({
+                    "ts": now_iso(), "source": FALLBACK_SOURCE, "type": "generated",
+                    "requestId": request_id, "mode": mode,
+                    "nodeCount": v.get("nodeCount").cloned().unwrap_or(json!(0)),
+                    "switched": v.get("switched").cloned().unwrap_or(json!(true)),
+                    "removed": removed
+                }),
+            );
+            Ok(())
+        }
+        Err((code, e)) => {
+            if is_permanent(code) {
+                remove_job(state, request_id);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// chat：对话改图 + 回执。回执必须写，否则前端会一直卡在「外部 AI 正在处理」。
+fn chat_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<(), String> {
+    match crate::brainstorm::chat(state, job, true) {
+        Ok(v) => {
+            let reply = v.get("reply").and_then(|r| r.as_str()).unwrap_or("已完成。");
+            let changes = v.get("changes").and_then(|c| c.as_u64()).unwrap_or(0);
+            {
+                let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                chat_result_put(state, request_id, reply, changes);
+                queue_remove(state, request_id);
+            }
+            Ok(())
+        }
+        Err((code, e)) => {
+            if is_permanent(code) {
+                let _guard = state.write_lock.lock().unwrap_or_else(|x| x.into_inner());
+                chat_result_put(state, request_id, &format!("处理失败：{e}"), 0);
+                queue_remove(state, request_id);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// evaluate：全盘评估并写回图元信息，然后出队。
+fn evaluate_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<(), String> {
+    match crate::brainstorm::evaluate(state, job, true) {
+        Ok(_) => {
+            remove_job(state, request_id);
+            Ok(())
+        }
+        Err((code, e)) => {
+            if is_permanent(code) {
+                remove_job(state, request_id);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// 调用 chat/completions，返回首个 choice 的 content 原文

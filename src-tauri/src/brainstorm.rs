@@ -5,12 +5,13 @@
 // 与 tnfb 的差异：数据层走 store.rs（桌面版多主题 + 原子写），模型层走 llm.rs（带纠错重试）。
 use crate::llm::{call_llm_json, LlmConfig};
 use crate::store::{
-    clean_text, find_node, now_iso, write_heartbeat, write_json_atomic, AppState,
+    clean_text, external_present, find_node, now_iso, write_heartbeat, write_json_atomic, AppState,
     GENERATING, MAX_DETAIL_CHARS, MAX_LABEL_CHARS,
 };
 use serde_json::{json, Map, Value};
-use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------- 工具 ----------
 
@@ -20,16 +21,8 @@ fn sanitize_topic_name(name: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     };
-    let n: String = raw.trim().chars().take(40).collect();
-    if n.is_empty() {
-        return String::new();
-    }
-    n.chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => c,
-        })
-        .collect()
+    // 统一走 store 的实现：分隔符、控制字符、Windows 保留名、结尾点空格都处理
+    crate::store::safe_topic_name(&raw)
 }
 
 fn clamp_label(v: &Value) -> String {
@@ -53,13 +46,6 @@ fn next_node_id(nodes: &[Value]) -> String {
         }
     }
     format!("n{}", max + 1)
-}
-
-fn has_root(nodes: &[Value]) -> bool {
-    #[allow(dead_code)]
-    nodes
-        .iter()
-        .any(|n| n.get("parent").map(|p| p.is_null() || p.as_str() == Some("root")).unwrap_or(false))
 }
 
 // ---------- prompt（移植自 tnfb） ----------
@@ -225,7 +211,26 @@ fn resolve_llm(state: &AppState, body: &Value) -> Result<LlmConfig, (u16, String
     Ok(base_cfg)
 }
 
-pub fn generate(state: &AppState, body: &Value) -> Result<Value, (u16, String)> {
+/// 外部 AI 值守期间，内置模型一律不参与（HTTP 与 MCP 两条入口共用）
+const GUARDED_MSG: &str =
+    "外部 AI 值守中，内置模型已停用；请让外部 AI 直接写图，或先断开外部 AI";
+
+/// `allow_external`：调用方本身就是外部 AI 通道（MCP stdio）。
+///
+/// 「内置模型让路」的本意是防止兜底线程跟外部值守抢队列，但 MCP 工具
+/// （generate_topic / expand_node / chat_edit / evaluate / restructure）是
+/// 外部 AI 显式请求「用内置模型生成」的入口。MCP 进程一起来就每 3 秒写
+/// source="mcp" 的心跳，会让 external_present() 恒为 true——若不豁免，
+/// 这批工具会永远返回 409，等于注册了却不可用。
+/// 因此 MCP 传 true，HTTP 通道传 false（保持原语义）。
+pub fn generate(
+    state: &AppState,
+    body: &Value,
+    allow_external: bool,
+) -> Result<Value, (u16, String)> {
+    if !allow_external && external_present(state) {
+        return Err((409, GUARDED_MSG.into()));
+    }
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("");
     // 互斥：一次只跑一个同步生成任务
     if GENERATING.swap(true, Ordering::SeqCst) {
@@ -233,6 +238,10 @@ pub fn generate(state: &AppState, body: &Value) -> Result<Value, (u16, String)> 
     }
     write_heartbeat(state, true, "fallback-llm");
     let result = generate_inner(state, body, mode);
+    // 兜底：任何早退路径若漏了 prog_end，前端会永远停在「生成中」的浮层上
+    if result.is_err() {
+        prog_end(None);
+    }
     write_heartbeat(state, false, "fallback-llm");
     GENERATING.store(false, Ordering::SeqCst);
     result
@@ -241,6 +250,17 @@ pub fn generate(state: &AppState, body: &Value) -> Result<Value, (u16, String)> 
 fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (u16, String)> {
     // 请求级 LLM 覆盖（body.llm）优先于内置兜底配置
     let cfg: LlmConfig = resolve_llm(state, body)?;
+
+    // 结构重组 / 切换 / 重生成
+    if mode == "regen" {
+        return gen_regen(state, body, &cfg);
+    }
+    if mode == "restructure" {
+        return gen_restructure(state, body, &cfg);
+    }
+    if mode == "switchstruct" {
+        return gen_switchstruct(state, body);
+    }
 
     if mode == "new" {
         let topic = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
@@ -275,27 +295,71 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
                 return Err((409, format!("主题「{topic}」已存在，请换一个名字")));
             }
         }
-        let messages = build_new_topic_messages(&topic, depth, &requirement, diverge_level);
+        let structure = if body.get("structure").and_then(|s| s.as_str()) == Some("chain") {
+            "chain"
+        } else {
+            "tree"
+        };
+        prog_begin(&topic, depth, &format!("生成「{}」", topic));
+        prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
+        let messages = if structure == "chain" {
+            build_chain_new_messages(&topic, depth, &requirement, diverge_level)
+        } else {
+            build_new_topic_messages(&topic, depth, &requirement, diverge_level)
+        };
         let max_tokens = if depth >= 4 { 20000 } else { 9000 };
-        let tree = call_llm_json(&cfg, messages, max_tokens, 0.4 + (diverge_level as f64 / 100.0) * 0.6, &state.data_dir)
-            .map_err(|e| (500, e))?;
-        let nodes = flatten_tree(&tree);
+        let tree = match call_llm_json(&cfg, messages, max_tokens, 0.4 + (diverge_level as f64 / 100.0) * 0.6, &state.data_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                prog_end(Some(&e));
+                return Err((500, e));
+            }
+        };
+        prog_set(96, "parse", "正在解析与校验数据…");
+        let norm = if structure == "chain" {
+            normalize_chain_tree(&tree, &topic)
+        } else {
+            None
+        };
+        let layers: Vec<String> = if structure == "chain" {
+            norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
+                tree.get("layers")
+                    .and_then(|l| l.as_array())
+                    .map(|a| a.iter().map(|x| clamp_label(x)).filter(|s| !s.is_empty()).take(8).collect())
+                    .unwrap_or_default()
+            })
+        } else {
+            Vec::new()
+        };
+        let body_tree = norm.map(|(t, _)| t).unwrap_or(tree);
+        let nodes = flatten_tree(&body_tree);
         if nodes.is_empty() {
+            prog_end(Some("模型没有生成有效节点，请重试"));
             return Err((500, "模型没有生成有效节点，请重试".into()));
         }
         let count = nodes.len();
         let data = json!({
             "topic": topic,
+            "structure": structure,
+            "layers": layers,
             "diverge": if diverge_level <= 33 { "conservative" } else if diverge_level >= 67 { "divergent" } else { "balanced" },
             "divergeLevel": diverge_level,
             "requirement": requirement,
             "depth": depth,
             "createdAt": now_iso(),
+            "contentRev": 0,
             "nodes": nodes,
         });
+        prog_set(99, "write", "正在保存…");
+        {
+            // 与外部 AI 的写回串行，避免整树替换覆盖并发写入
+            let _guard = state.write_lock.lock().unwrap();
         write_json_atomic(&fp, &data).map_err(|e| (500, e))?;
+        }
         state.set_current(&topic);
-        return Ok(json!({ "ok": true, "topic": topic, "nodeCount": count }));
+        prog_set(100, "done", "完成");
+        prog_end(None);
+        return Ok(json!({ "ok": true, "topic": topic, "structure": structure, "nodeCount": count }));
     }
 
     if mode == "expand" {
@@ -317,7 +381,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
             .unwrap_or(50)
             .clamp(0, 100);
         let graph_path = state.current_graph_path();
-        let mut graph = crate::store::read_json_file(&graph_path)
+        let graph = crate::store::read_json_file(&graph_path)
             .map(|(_, v)| v)
             .ok_or((404, "还没有主题".to_string()))?;
         let topic = graph.get("topic").and_then(|t| t.as_str()).unwrap_or("").to_string();
@@ -333,18 +397,77 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
             .filter(|n| n.get("parent").and_then(|p| p.as_str()) == Some(node_id.as_str()))
             .filter_map(|n| n.get("label").and_then(|l| l.as_str()).map(String::from))
             .collect();
-        let messages =
-            build_expand_messages(&topic, &node_label, &node_detail, &siblings, diverge_level, &requirement);
+        let messages = if structure_of(&graph) == "chain" {
+            let layers: Vec<String> = graph
+                .get("layers")
+                .and_then(|l| l.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            // 回溯从根到当前节点的链路
+            let mut rev: Vec<Value> = Vec::new();
+            let mut cursor = Some(node_id.clone());
+            let mut guard = 0;
+            while let Some(cid) = cursor {
+                if guard > 30 {
+                    break;
+                }
+                guard += 1;
+                match find_node(&graph, &cid) {
+                    Some(n) => {
+                        rev.push(n.clone());
+                        cursor = n.get("parent").and_then(|p| p.as_str()).map(String::from);
+                    }
+                    None => break,
+                }
+            }
+            rev.reverse();
+            let chain_depth = if rev.is_empty() { 0 } else { rev.len() as u64 - 1 };
+            let next_layer = layers.get(chain_depth as usize).cloned().unwrap_or_default();
+            let mut parts: Vec<String> = Vec::new();
+            for (i, n) in rev.iter().enumerate().skip(1) {
+                let label = n.get("label").and_then(|l| l.as_str()).unwrap_or("");
+                let prefix = layers.get(i - 1).map(|l| format!("{}·", l)).unwrap_or_default();
+                if i == rev.len() - 1 {
+                    parts.push(format!("{}{}（当前节点）", prefix, label));
+                } else {
+                    parts.push(format!("{}{}", prefix, label));
+                }
+            }
+            let path_text = if parts.is_empty() { node_label.clone() } else { parts.join(" → ") };
+            build_chain_expand_messages(&topic, chain_depth, &next_layer, &path_text, diverge_level, &requirement)
+        } else {
+            build_expand_messages(&topic, &node_label, &node_detail, &siblings, diverge_level, &requirement)
+        };
         let parsed = call_llm_json(&cfg, messages, 4000, 0.4 + (diverge_level as f64 / 100.0) * 0.6, &state.data_dir)
             .map_err(|e| (500, e))?;
         let kids = parsed.get("children").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         let added_out;
-        let mut new_nodes: Vec<Value> = Vec::new();
         {
-            let arr = graph["nodes"].as_array_mut().unwrap();
+            // 生成期间图可能已被外部 AI 改过（外部模型优先级最高）。
+            // 因此写盘段：拿写锁 → 重新读磁盘最新图 → 把新分支合并进去，绝不覆盖别人的改动。
+            let _guard = state.write_lock.lock().unwrap();
+            let mut latest = crate::store::read_json_file(&graph_path)
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| graph.clone());
+            let arr = latest["nodes"]
+                .as_array_mut()
+                .ok_or((500, "图结构异常".to_string()))?;
+            if !arr
+                .iter()
+                .any(|n| n.get("id").and_then(|x| x.as_str()) == Some(node_id.as_str()))
+            {
+                return Err((404, "目标节点已不存在（生成期间被删除），未写入".into()));
+            }
+            // 以最新图上的子分支为准去重，而不是生成前的快照
+            let existing: Vec<String> = arr
+                .iter()
+                .filter(|n| n.get("parent").and_then(|p| p.as_str()) == Some(node_id.as_str()))
+                .filter_map(|n| n.get("label").and_then(|l| l.as_str()).map(String::from))
+                .collect();
+            let mut new_nodes: Vec<Value> = Vec::new();
             for k in &kids {
                 let label = clamp_label(k.get("label").unwrap_or(&Value::Null));
-                if label.is_empty() || siblings.iter().any(|s| s == &label) {
+                if label.is_empty() || existing.iter().any(|s| s == &label) {
                     continue; // 空 label / 与已有子分支重复 → 跳过
                 }
                 let id = {
@@ -361,24 +484,804 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
             }
             let added_now = new_nodes.len();
             if added_now == 0 {
-                return Err((500, "模型没有生成有效的新分支，请重试".into()));
+                return Err((
+                    409,
+                    "模型返回的分支全部与现有子分支重复，未写入（可能有其他生成先到）".into(),
+                ));
             }
             arr.extend(new_nodes);
             // 生成完成必须停止流光
             if let Some(obj) = arr.iter_mut().find(|n| n.get("id").and_then(|x| x.as_str()) == Some(node_id.as_str())) {
                 if let Some(o) = obj.as_object_mut() {
                     o.remove("pending");
+                    o.remove("pendingAt");
                 }
             }
+            latest["updatedAt"] = json!(now_iso());
+            write_json_atomic(&graph_path, &latest).map_err(|e| (500, e))?;
             added_out = added_now;
         }
-        graph["updatedAt"] = json!(now_iso());
-        write_json_atomic(&graph_path, &graph).map_err(|e| (500, e))?;
         return Ok(json!({ "ok": true, "topic": topic, "nodeId": node_id, "added": added_out }));
     }
 
     Err((400, "未知 mode，支持 new / expand".into()))
 }
+
+
+// ================= 生成进度（前端等待浮层轮询 /api/progress） =================
+
+#[derive(Default)]
+struct Progress {
+    active: bool,
+    pct: u64,
+    phase: String,
+    note: String,
+    topic: String,
+    depth: u64,
+    updated_at: u64,
+}
+
+static PROGRESS: OnceLock<Mutex<Progress>> = OnceLock::new();
+
+fn prog() -> &'static Mutex<Progress> {
+    PROGRESS.get_or_init(|| Mutex::new(Progress::default()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn prog_begin(topic: &str, depth: u64, note: &str) {
+    if let Ok(mut p) = prog().lock() {
+        p.active = true;
+        p.pct = 2;
+        p.phase = "prepare".into();
+        p.note = note.to_string();
+        p.topic = topic.to_string();
+        p.depth = depth;
+        p.updated_at = now_ms();
+    }
+}
+
+fn prog_set(pct: u64, phase: &str, note: &str) {
+    if let Ok(mut p) = prog().lock() {
+        p.pct = p.pct.max(pct.min(100));
+        p.phase = phase.to_string();
+        p.note = note.to_string();
+        p.updated_at = now_ms();
+    }
+}
+
+fn prog_end(err: Option<&str>) {
+    if let Ok(mut p) = prog().lock() {
+        p.active = false;
+        if let Some(e) = err {
+            p.phase = "error".into();
+            p.note = e.to_string();
+        }
+        p.updated_at = now_ms();
+    }
+}
+
+pub fn progress_snapshot() -> Value {
+    let (active, pct, phase, note, topic, depth, updated_at) = match prog().lock() {
+        Ok(p) => (p.active, p.pct, p.phase.clone(), p.note.clone(), p.topic.clone(), p.depth, p.updated_at),
+        Err(_) => (false, 0, String::new(), String::new(), String::new(), 0, 0),
+    };
+    json!({
+        "ok": true,
+        "active": active,
+        "pct": pct,
+        "phase": phase,
+        "note": note,
+        "topic": topic,
+        "depth": depth,
+        "updatedAt": updated_at
+    })
+}
+
+// ================= 线性递进（chain）提示词 =================
+
+fn tone_of(lvl: u64) -> &'static str {
+    if lvl <= 33 {
+        "务实收敛，贴近常见可落地的方向"
+    } else if lvl >= 67 {
+        "大胆跨领域联想，允许非常规角度"
+    } else {
+        "平衡兼顾常规与新颖角度"
+    }
+}
+
+fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64) -> Vec<Value> {
+    let tone = tone_of(diverge);
+    let sys = "你是一个「线性递进」头脑风暴引擎：围绕主题沿一条思路层层深入，每一层只聚焦一个维度，下一层必须站在上一层确定的语境里继续具体化——像一步步写出一段完整描述，而不是把维度平铺成并列分类。\
+严格只输出一个 JSON 对象，不要输出任何解释文字或代码块之外的内容。\
+JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"label\":\"主题\",\"detail\":\"一句话总述并点出链路（如：按 ①穿搭 ②场景 ③神态 层层递进）\",\"children\":[{\"label\":\"...\",\"detail\":\"...\",\"children\":[...]}]}}\
+生成规则：\
+1) 整棵树共用同一条层级序列（layers），层名按排序原则拟定；用户指定了顺序就必须照用；\
+2) 层级排序原则：按「选择空间从小到大、对后续的约束从强到弱」——选项少、决定快、会约束后面内容的维度放最前（如 类型/基调/风格），可能性多、需要大量展开思考的维度放后面（如 剧情/细节/画面）；先收窄、后深入；\
+3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字，尽量具体、有画面感）；detail 是一句 15-40 字的说明，写清该层的具体内容；\
+4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；\
+5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；\
+6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。";
+    let user = format!(
+        "主题：{}\n共 {} 层（沿层级序列从第 1 个维度递进到第 {} 个维度）\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}现在只输出 JSON。",
+        topic,
+        depth,
+        depth,
+        if requirement.is_empty() {
+            "由你按排序原则拟定，并写进 JSON 的 layers 字段"
+        } else {
+            "若分层要求中指定了顺序，必须照用；未指定则按排序原则由你拟定，并写进 JSON 的 layers 字段"
+        },
+        tone,
+        diverge,
+        if requirement.is_empty() {
+            String::new()
+        } else {
+            format!("分层要求（必须遵守）：{}\n", requirement)
+        }
+    );
+    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
+}
+
+fn build_chain_expand_messages(
+    topic: &str,
+    depth: u64,
+    next_layer: &str,
+    path_text: &str,
+    diverge: u64,
+    requirement: &str,
+) -> Vec<Value> {
+    let tone = if diverge <= 33 {
+        "务实收敛"
+    } else if diverge >= 67 {
+        "大胆跨领域"
+    } else {
+        "平衡"
+    };
+    let sys = "你是一个「线性递进」头脑风暴引擎。请给当前节点生成“下一步”的 2-3 个选项：比当前节点更具体，且必须接住这条链路已确定的语境。\
+严格只输出一个 JSON 对象：{\"children\":[{\"label\":\"...\",\"detail\":\"...\"},...]}，不要输出其他内容。\
+label 是短名（4-14 字，具体、有画面感）；detail 一句话 15-40 字。";
+    let user = format!(
+        "主题：{}\n链路：{}\n当前节点层级：第 {} 层{}\n发散风格：{}（{}/100）\n{}只输出 JSON。",
+        topic,
+        path_text,
+        depth,
+        if next_layer.is_empty() {
+            "\n（已是最后一层：改为给出 2-3 个更细的落地细节）".to_string()
+        } else {
+            format!("\n下一层维度：{}", next_layer)
+        },
+        tone,
+        diverge,
+        if requirement.is_empty() {
+            String::new()
+        } else {
+            format!("额外要求：{}\n", requirement)
+        }
+    );
+    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
+}
+
+fn build_restructure_messages(
+    target: &str,
+    tree_text: &str,
+    depth: u64,
+    diverge: u64,
+    notes_text: &str,
+    cur_layers: &str,
+    src_l1: &str,
+    req: &str,
+) -> Vec<Value> {
+    let is_chain = target == "chain";
+    let tone = tone_of(diverge);
+    let sys = format!(
+        "你是一个头脑风暴引擎。这是一次【结构重组】任务：用户已经围绕主题做过一轮脑暴，现在要把现有内容重新组织成{}结构。\
+最高优先级：若用户消息中给出「层级方向备注」，重组后的层级必须严格按备注执行——layers 数组、每层名称与聚焦方向都要与备注一致，不得另拟、不得遗漏。\
+{}\
+重组要求：保留现有脑暴中有价值的内容与措辞（可以精炼、合并、微调），按目标结构重新组织；允许少量补齐，但不要凭空发明与原内容无关的新方向。\
+发散风格：{}（发散度 {}/100）。\
+只输出一个 JSON 对象{}。",
+        if is_chain { "「线性递进」" } else { "「发散分类」" },
+        if is_chain {
+            "递进结构：沿一条思路层层深入，每一层只聚焦一个维度，下一层必须站在上一层确定的语境里继续具体化；层级排序按「选择空间从小到大、对后续约束从强到弱」。"
+        } else {
+            "发散结构：围绕主题铺开多个方向（一级），每个方向再各自展开子分支，逐层落到具体内容。"
+        },
+        tone,
+        diverge,
+        if is_chain {
+            "：{\"layers\":[\"层1\",\"层2\"],\"root\":{\"label\":\"主题\",\"detail\":\"总述\",\"children\":[...]}}"
+        } else {
+            "：{\"root\":{\"label\":\"主题\",\"detail\":\"总述\",\"children\":[...]}}"
+        }
+    );
+    let user = format!(
+        "目标结构：{}\n目标层数：{}\n{}\n{}\n{}\n{}\n现有内容：\n{}\n请按目标结构重组，只输出 JSON。",
+        if is_chain { "线性递进" } else { "发散分类" },
+        depth,
+        if notes_text.is_empty() {
+            String::new()
+        } else {
+            format!("层级方向备注（必须遵守）：{}", notes_text)
+        },
+        if cur_layers.is_empty() {
+            String::new()
+        } else {
+            format!("当前层级序列：{}", cur_layers)
+        },
+        if src_l1.is_empty() {
+            String::new()
+        } else {
+            format!("现有的一级方向：{}", src_l1)
+        },
+        if req.is_empty() {
+            String::new()
+        } else {
+            format!("原始分层要求：{}", req)
+        },
+        tree_text
+    );
+    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
+}
+
+/// 把模型返回的链式结构归一化成 {root:{...}} + layers
+fn normalize_chain_tree(tree: &Value, fallback: &str) -> Option<(Value, Vec<String>)> {
+    if let Some(root) = tree.get("root") {
+        if root.is_object() {
+            let layers: Vec<String> = tree
+                .get("layers")
+                .and_then(|l| l.as_array())
+                .map(|a| {
+                    a.iter()
+                        .map(|x| {
+                            if x.is_string() {
+                                clamp_label(x)
+                            } else {
+                                clamp_label(x.get("focus").or_else(|| x.get("label")).unwrap_or(&Value::Null))
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some((json!({ "root": root }), layers));
+        }
+    }
+    let arr = tree.get("layers")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut kids: Vec<Value> = Vec::new();
+    for ly in arr {
+        if let Some(t) = ly.as_str() {
+            kids.push(json!({ "label": clamp_label(&json!(t)), "detail": "" }));
+            continue;
+        }
+        let obj = match ly.as_object() {
+            Some(o) => o,
+            None => continue,
+        };
+        let lb = obj
+            .get("focus")
+            .or_else(|| obj.get("label"))
+            .or_else(|| obj.get("name"))
+            .map(|v| clamp_label(v))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未命名层".to_string());
+        let dt = obj
+            .get("context_entry")
+            .or_else(|| obj.get("detail"))
+            .or_else(|| obj.get("desc"))
+            .map(|v| clamp_detail(v))
+            .unwrap_or_default();
+        let items = obj
+            .get("content")
+            .and_then(|c| c.as_array())
+            .or_else(|| obj.get("items").and_then(|c| c.as_array()));
+        let ch: Vec<Value> = items
+            .map(|a| {
+                a.iter()
+                    .map(|it| {
+                        let l = if it.is_string() {
+                            clamp_label(it)
+                        } else {
+                            clamp_label(it.get("label").or_else(|| it.get("name")).unwrap_or(&Value::Null))
+                        };
+                        json!({ "label": l, "detail": "" })
+                    })
+                    .filter(|v| !v.get("label").and_then(|l| l.as_str()).unwrap_or("").is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        kids.push(json!({ "label": lb, "detail": dt, "children": ch }));
+    }
+    if kids.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = kids
+        .iter()
+        .map(|k| k.get("label").and_then(|l| l.as_str()).unwrap_or("").to_string())
+        .collect();
+    let theme = tree
+        .get("theme")
+        .or_else(|| tree.get("label"))
+        .map(|v| clamp_label(v))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| clamp_label(&json!(fallback)));
+    let detail = format!("按 {} 层层递进", labels.join(" → "));
+    let root = json!({ "label": theme, "detail": detail, "children": kids });
+    Some((json!({ "root": root }), labels.into_iter().take(8).collect()))
+}
+
+fn nodes_of(graph: &Value) -> Vec<Value> {
+    graph.get("nodes").and_then(|n| n.as_array()).cloned().unwrap_or_default()
+}
+
+fn structure_of(graph: &Value) -> String {
+    graph
+        .get("structure")
+        .and_then(|s| s.as_str())
+        .unwrap_or("tree")
+        .to_string()
+}
+
+// ---------- mode=regen（按指定结构整体重生成） ----------
+fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (u16, String)> {
+    let target = if body.get("structure").and_then(|s| s.as_str()) == Some("tree") { "tree" } else { "chain" };
+    let level = body.get("divergeLevel").and_then(|d| d.as_u64()).unwrap_or(50).clamp(0, 100);
+    let depth = body.get("depth").and_then(|d| d.as_u64()).unwrap_or(2).clamp(2, 4);
+    let req: String = body.get("requirement").and_then(|r| r.as_str()).unwrap_or("").chars().take(500).collect();
+    let cur = {
+        let t = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
+        if t.is_empty() { state.current_topic() } else { t }
+    };
+    let gp = state.topics_dir().join(format!("{}.json", cur));
+    let graph = crate::store::read_json_file(&gp).map(|(_, v)| v).ok_or((404, "还没有主题".to_string()))?;
+    let old_nodes = nodes_of(&graph);
+    if old_nodes.is_empty() {
+        return Err((400, "还没有主题".into()));
+    }
+    prog_begin(&cur, depth, &format!("正在以「{}」结构重新生成…", if target == "chain" { "递进链" } else { "发散树" }));
+    prog_set(6, "stream", "AI 正在重新生成，请勿关闭页面…");
+    let messages = if target == "chain" {
+        build_chain_new_messages(&cur, depth, &req, level)
+    } else {
+        build_new_topic_messages(&cur, depth, &req, level)
+    };
+    let max_tokens = if depth >= 4 { 20000 } else { 9000 };
+    let tree = match call_llm_json(cfg, messages, max_tokens, 0.4 + (level as f64 / 100.0) * 0.6, &state.data_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            prog_end(Some(&e));
+            return Err((500, e));
+        }
+    };
+    prog_set(96, "parse", "正在解析与校验数据…");
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur) } else { None };
+    let layers: Vec<String> = if target == "chain" {
+        norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
+            tree.get("layers")
+                .and_then(|l| l.as_array())
+                .map(|a| a.iter().map(|x| clamp_label(x)).filter(|s| !s.is_empty()).take(8).collect())
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
+    let body_tree = norm.map(|(t, _)| t).unwrap_or(tree);
+    let nodes = flatten_tree(&body_tree);
+    if nodes.is_empty() {
+        prog_end(Some("模型没有生成有效节点，请重试"));
+        return Err((500, "模型没有生成有效节点，请重试".into()));
+    }
+    let mut versions = graph.get("structVersions").cloned().unwrap_or_else(|| json!({}));
+    if let Some(v) = versions.as_object_mut() {
+        let old_struct = structure_of(&graph);
+        v.insert(old_struct, json!({
+            "depth": graph.get("depth").cloned().unwrap_or(json!(depth)),
+            "layers": graph.get("layers").cloned().unwrap_or(json!([])),
+            "nodes": old_nodes
+        }));
+        v.insert(target.to_string(), json!({
+            "depth": depth, "layers": layers, "nodes": nodes
+        }));
+    }
+    prog_set(99, "write", "正在保存…");
+    let rev = graph.get("contentRev").and_then(|r| r.as_u64()).unwrap_or(0) + 1;
+    let data = json!({
+        "topic": cur,
+        "structure": target,
+        "layers": layers,
+        "diverge": if level <= 33 { "conservative" } else if level >= 67 { "divergent" } else { "balanced" },
+        "divergeLevel": level,
+        "requirement": req,
+        "depth": depth,
+        "createdAt": graph.get("createdAt").cloned().unwrap_or_else(|| json!(now_iso())),
+        "updatedAt": now_iso(),
+        "contentRev": rev,
+        "nodes": nodes,
+        "structVersions": versions
+    });
+    {
+        // 与外部 AI 的写回串行，避免整树替换覆盖并发写入
+        let _guard = state.write_lock.lock().unwrap();
+    write_json_atomic(&gp, &data).map_err(|e| (500, e))?;
+    }
+    prog_set(100, "done", "完成");
+    prog_end(None);
+    Ok(json!({ "ok": true, "topic": cur, "structure": target, "nodeCount": data["nodes"].as_array().map(|a| a.len()).unwrap_or(0) }))
+}
+
+// ---------- mode=restructure（现有内容重组成另一结构） ----------
+fn gen_restructure(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (u16, String)> {
+    let target = if body.get("structure").and_then(|s| s.as_str()) == Some("tree") { "tree" } else { "chain" };
+    let level = body.get("divergeLevel").and_then(|d| d.as_u64()).unwrap_or(50).clamp(0, 100);
+    let cur = {
+        let t = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
+        if t.is_empty() { state.current_topic() } else { t }
+    };
+    let gp = state.topics_dir().join(format!("{}.json", cur));
+    let graph = crate::store::read_json_file(&gp).map(|(_, v)| v).ok_or((404, "还没有主题".to_string()))?;
+    let old_nodes = nodes_of(&graph);
+    if old_nodes.len() < 3 {
+        return Err((400, "当前主题内容太少，无法重组".into()));
+    }
+    if structure_of(&graph) == target {
+        return Err((400, "当前主题已经是该结构".into()));
+    }
+    let cur_layers: Vec<String> = graph
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let depth = if target == "chain" {
+        if !cur_layers.is_empty() {
+            (cur_layers.len() as u64).clamp(2, 4)
+        } else {
+            graph.get("depth").and_then(|d| d.as_u64()).unwrap_or(3).clamp(2, 4)
+        }
+    } else {
+        graph.get("depth").and_then(|d| d.as_u64()).unwrap_or(3).clamp(2, 4)
+    };
+    let notes_text = graph
+        .get("layerNotes")
+        .and_then(|n| n.as_object())
+        .map(|o| {
+            let mut ks: Vec<u64> = o.keys().filter_map(|k| k.parse::<u64>().ok()).collect();
+            ks.sort();
+            ks.iter()
+                .filter_map(|k| o.get(&k.to_string()).and_then(|v| v.as_str()).map(|v| format!("第{}层：{}", k, v)))
+                .collect::<Vec<String>>()
+                .join("；")
+        })
+        .unwrap_or_default();
+    let src_l1 = old_nodes
+        .iter()
+        .filter(|n| n.get("parent").and_then(|p| p.as_str()) == Some("root"))
+        .filter_map(|n| n.get("label").and_then(|l| l.as_str()).map(String::from))
+        .take(8)
+        .collect::<Vec<String>>()
+        .join("、");
+    prog_begin(&cur, depth, &format!("正在重组为{}…", if target == "chain" { "递进链" } else { "发散树" }));
+    prog_set(6, "stream", "AI 正在重组结构，请勿关闭页面…");
+    let tree_text = render_tree_text(&graph);
+    let messages = build_restructure_messages(
+        target,
+        &tree_text,
+        depth,
+        level,
+        &notes_text,
+        &cur_layers.join(" → "),
+        &src_l1,
+        graph.get("requirement").and_then(|r| r.as_str()).unwrap_or(""),
+    );
+    let max_tokens = if depth >= 4 { 20000 } else { 12000 };
+    let tree = match call_llm_json(cfg, messages, max_tokens, 0.4 + (level as f64 / 100.0) * 0.6, &state.data_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            prog_end(Some(&e));
+            return Err((500, e));
+        }
+    };
+    prog_set(96, "parse", "正在解析与校验数据…");
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur) } else { None };
+    let layers: Vec<String> = if target == "chain" {
+        norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
+            tree.get("layers")
+                .and_then(|l| l.as_array())
+                .map(|a| a.iter().map(|x| clamp_label(x)).filter(|s| !s.is_empty()).take(8).collect())
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
+    let body_tree = norm.map(|(t, _)| t).unwrap_or(tree);
+    let nodes = flatten_tree(&body_tree);
+    if nodes.is_empty() {
+        prog_end(Some("模型没有生成有效节点，请重试"));
+        return Err((500, "模型没有生成有效节点，请重试".into()));
+    }
+    let mut versions = graph.get("structVersions").cloned().unwrap_or_else(|| json!({}));
+    if let Some(v) = versions.as_object_mut() {
+        let old_struct = structure_of(&graph);
+        v.insert(old_struct, json!({
+            "depth": graph.get("depth").cloned().unwrap_or(json!(depth)),
+            "layers": graph.get("layers").cloned().unwrap_or(json!([])),
+            "nodes": old_nodes
+        }));
+        v.insert(target.to_string(), json!({ "depth": depth, "layers": layers, "nodes": nodes }));
+    }
+    prog_set(99, "write", "正在保存…");
+    // 内容整块换掉了，rev 必须递增：前端靠 evaluations.rev 判断评估是否过期
+    let rev = graph.get("contentRev").and_then(|r| r.as_u64()).unwrap_or(0) + 1;
+    let data = json!({
+        "topic": cur,
+        "structure": target,
+        "layers": layers,
+        "contentRev": rev,
+        "structVersions": versions,
+        "diverge": graph.get("diverge").cloned().unwrap_or(json!("balanced")),
+        "divergeLevel": level,
+        "requirement": graph.get("requirement").cloned().unwrap_or(json!("")),
+        "depth": depth,
+        "createdAt": graph.get("createdAt").cloned().unwrap_or_else(|| json!(now_iso())),
+        "updatedAt": now_iso(),
+        "nodes": nodes
+    });
+    {
+        // 与外部 AI 的写回串行，避免整树替换覆盖并发写入
+        let _guard = state.write_lock.lock().unwrap();
+    write_json_atomic(&gp, &data).map_err(|e| (500, e))?;
+    }
+    prog_set(100, "done", "完成");
+    prog_end(None);
+    Ok(json!({ "ok": true, "topic": cur, "structure": target, "nodeCount": data["nodes"].as_array().map(|a| a.len()).unwrap_or(0) }))
+}
+
+// ---------- mode=switchstruct（用缓存版本切换结构） ----------
+fn gen_switchstruct(state: &AppState, body: &Value) -> Result<Value, (u16, String)> {
+    let target = if body.get("structure").and_then(|s| s.as_str()) == Some("tree") { "tree" } else { "chain" };
+    let cur = {
+        let t = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
+        if t.is_empty() { state.current_topic() } else { t }
+    };
+    let gp = state.topics_dir().join(format!("{}.json", cur));
+    let graph = crate::store::read_json_file(&gp).map(|(_, v)| v).ok_or((404, "还没有主题".to_string()))?;
+    if nodes_of(&graph).is_empty() {
+        return Err((400, "还没有主题".into()));
+    }
+    if structure_of(&graph) == target {
+        return Err((400, "当前主题已经是该结构".into()));
+    }
+    let mut versions = graph.get("structVersions").cloned().unwrap_or_else(|| json!({}));
+    if let Some(v) = versions.as_object_mut() {
+        let old_struct = structure_of(&graph);
+        v.insert(old_struct, json!({
+            "depth": graph.get("depth").cloned().unwrap_or(json!(3)),
+            "layers": graph.get("layers").cloned().unwrap_or(json!([])),
+            "nodes": nodes_of(&graph)
+        }));
+    }
+    let cached = versions.get(target).cloned().unwrap_or(Value::Null);
+    let cached_nodes = nodes_of(&cached);
+    if cached_nodes.is_empty() {
+        return Ok(json!({ "ok": true, "switched": false, "reason": "需要AI生成" }));
+    }
+    // 切到缓存版本同样是换了一整份内容：rev 递增，评估才不会继续挂在旧内容上
+    let rev = graph.get("contentRev").and_then(|r| r.as_u64()).unwrap_or(0) + 1;
+    let data = json!({
+        "topic": cur,
+        "structure": target,
+        "layers": cached.get("layers").cloned().unwrap_or(json!([])),
+        "diverge": graph.get("diverge").cloned().unwrap_or(json!("balanced")),
+        "divergeLevel": graph.get("divergeLevel").cloned().unwrap_or(json!(50)),
+        "requirement": graph.get("requirement").cloned().unwrap_or(json!("")),
+        "depth": cached.get("depth").cloned().unwrap_or(json!(3)),
+        "createdAt": graph.get("createdAt").cloned().unwrap_or_else(|| json!(now_iso())),
+        "updatedAt": now_iso(),
+        "contentRev": rev,
+        "nodes": cached_nodes,
+        "structVersions": versions
+    });
+    {
+        // 与外部 AI 的写回串行，避免整树替换覆盖并发写入
+        let _guard = state.write_lock.lock().unwrap();
+    write_json_atomic(&gp, &data).map_err(|e| (500, e))?;
+    }
+    Ok(json!({ "ok": true, "switched": true, "structure": target, "nodeCount": data["nodes"].as_array().map(|a| a.len()).unwrap_or(0) }))
+}
+
+// ================= 全盘评估（/api/evaluate） =================
+
+fn build_evaluate_messages(graph: &Value, tree_text: &str, sel_text: &str) -> Vec<Value> {
+    let is_chain = structure_of(graph) == "chain";
+    let layers = graph
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>().join(" → "))
+        .unwrap_or_default();
+    let sys = format!(
+        "你是一位资深创意评审。用户给了你一整套头脑风暴材料（{}结构）。\
+你的任务【把全部材料放在一起通盘判断】：先提炼一句核心，再分别给出四个维度的最佳组合（不是主推/备选，而是四种不同的“最好”）：\
+① kind=\"novel\" 最新颖：最跳出套路、最有反差与新鲜感的一套；\
+② kind=\"coherent\" 最协调：各部分风格统一、气质一致、逻辑最自洽的一套；\
+③ kind=\"actionable\" 最落地：每一项都能直接执行/直接写成具体内容的一套；\
+④ kind=\"leap\" 最跳跃：故意跨分支（跨层级）连接——挑出彼此不在正常结构路径上的节点，用“潜在关联”把它们串起来（意象、材质、动作、情绪的暗合），每一跳都要解释这个关联为什么成立（why）。整体要给人“没想到但说得通”的惊喜感。\
+{}\
+novelty/actionability/coherence 为 0-10 整数评分；reason 为该组合的一句话理由。\
+links 仅在 leap 里给：按 nodes 顺序描述相邻两个节点之间的关联含义（why，一句话），并给出 tag——不超过 6 个字的简短概括（例如“同色呼应”“情绪递进”）；from/to 用真实节点 id。\
+用户标★收藏或已放入池子的条目通常更符合其口味，可适度提高权重。nodes 只能使用输入中出现的真实节点 id。\
+严格只输出 JSON：{{\"core\":\"一句话核心\",\"paths\":[{{\"kind\":\"novel\",\"nodes\":[\"n3\",\"n8\"],\"novelty\":9,\"actionability\":6,\"coherence\":7,\"reason\":\"…\"}},{{\"kind\":\"leap\",\"nodes\":[\"n3\",\"n11\",\"n20\"],\"novelty\":9,\"actionability\":7,\"coherence\":6,\"reason\":\"…\",\"links\":[{{\"from\":\"n3\",\"to\":\"n11\",\"why\":\"…\",\"tag\":\"同色呼应\"}}]}}]}}",
+        if is_chain { "线性递进" } else { "发散分类" },
+        if is_chain {
+            "线性递进：novel/coherent/actionable 每条 = 从根到叶的完整链路（每层选 1 个）；leap = 跨层跳跃的 4~6 个节点序列 + 每一跳的 links。"
+        } else {
+            "发散分类：novel/coherent/actionable 每条 = 每个一级分支各挑 1 个条目（尽量覆盖全部分支）；leap = 跨分支挑 4~6 个节点 + 每一跳的 links。"
+        }
+    );
+    let topic = graph.get("topic").and_then(|t| t.as_str()).unwrap_or("");
+    let user = format!(
+        "主题：{}\n结构：{}{}\n{}\
+完整脑暴材料：\n{}\n请通盘评估，按四个维度输出，只输出 JSON。",
+        topic,
+        if is_chain { "线性递进" } else { "发散分类" },
+        if is_chain && !layers.is_empty() { format!("（层级：{}）", layers) } else { String::new() },
+        if sel_text.is_empty() { String::new() } else { format!("用户已选（池子）：{}\n", sel_text) },
+        tree_text
+    );
+    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
+}
+
+pub fn evaluate(
+    state: &AppState,
+    body: &Value,
+    allow_external: bool,
+) -> Result<Value, (u16, String)> {
+    if !allow_external && external_present(state) {
+        return Err((409, GUARDED_MSG.into()));
+    }
+    if GENERATING.swap(true, Ordering::SeqCst) {
+        return Err((429, "有生成任务正在进行中，请稍后再评估".into()));
+    }
+    write_heartbeat(state, true, "evaluate");
+    let result = evaluate_inner(state, body);
+    write_heartbeat(state, false, "evaluate");
+    GENERATING.store(false, Ordering::SeqCst);
+    result
+}
+
+fn evaluate_inner(state: &AppState, body: &Value) -> Result<Value, (u16, String)> {
+    let cur = {
+        let t = sanitize_topic_name(body.get("topic").unwrap_or(&Value::Null));
+        if t.is_empty() { state.current_topic() } else { t }
+    };
+    let gp = state.topics_dir().join(format!("{}.json", cur));
+    let graph = crate::store::read_json_file(&gp).map(|(_, v)| v).ok_or((404, "当前主题不存在".to_string()))?;
+    let nodes = nodes_of(&graph);
+    if nodes.len() < 3 {
+        return Err((400, "当前主题内容太少，无法评估".into()));
+    }
+    let cfg = resolve_llm(state, body)?;
+    let sel_ids: Vec<String> = body
+        .get("selected")
+        .and_then(|s| s.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .take(60)
+                .collect()
+        })
+        .unwrap_or_default();
+    let sel_text = sel_ids
+        .iter()
+        .filter_map(|id| find_node(&graph, id).map(|n| {
+            format!("{}({})", n.get("label").and_then(|l| l.as_str()).unwrap_or(""), id)
+        }))
+        .collect::<Vec<String>>()
+        .join("、");
+    let messages = build_evaluate_messages(&graph, &render_tree_text(&graph), &sel_text);
+    let out = call_llm_json(&cfg, messages, 6000, 0.3, &state.data_dir).map_err(|e| (500, e))?;
+
+    let ids: std::collections::HashSet<String> = nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(|i| i.as_str()).map(String::from))
+        .collect();
+    let allow = ["novel", "coherent", "actionable", "leap"];
+    let mut paths: Vec<Value> = Vec::new();
+    if let Some(arr) = out.get("paths").and_then(|p| p.as_array()) {
+        for p in arr {
+            let kind = match p.get("kind").and_then(|k| k.as_str()) {
+                Some(k) if allow.contains(&k) => k.to_string(),
+                _ => continue,
+            };
+            let pnodes: Vec<String> = p
+                .get("nodes")
+                .and_then(|n| n.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .filter(|s| ids.contains(*s))
+                        .take(12)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let min_n = if kind == "leap" { 3 } else { 2 };
+            if pnodes.len() < min_n {
+                continue;
+            }
+            let mut links: Vec<Value> = Vec::new();
+            if kind == "leap" {
+                if let Some(ls) = p.get("links").and_then(|l| l.as_array()) {
+                    for l in ls.iter().take(8) {
+                        let from = l.get("from").and_then(|x| x.as_str()).unwrap_or("");
+                        let to = l.get("to").and_then(|x| x.as_str()).unwrap_or("");
+                        if !ids.contains(from) || !ids.contains(to) {
+                            continue;
+                        }
+                        if !pnodes.iter().any(|x| x == from) || !pnodes.iter().any(|x| x == to) {
+                            continue;
+                        }
+                        links.push(json!({
+                            "from": from,
+                            "to": to,
+                            "why": clamp_detail(l.get("why").unwrap_or(&Value::Null)),
+                            "tag": clamp_label(l.get("tag").unwrap_or(&Value::Null)).chars().take(8).collect::<String>()
+                        }));
+                    }
+                }
+            }
+            let score = |k: &str| -> u64 {
+                p.get(k)
+                    .and_then(|v| v.as_f64())
+                    .map(|f| f.max(0.0).min(10.0).round() as u64)
+                    .unwrap_or(0)
+            };
+            paths.push(json!({
+                "kind": kind,
+                "nodes": pnodes,
+                "novelty": score("novelty"),
+                "actionability": score("actionability"),
+                "coherence": score("coherence"),
+                "reason": clamp_detail(p.get("reason").unwrap_or(&Value::Null)),
+                "links": links
+            }));
+            if paths.len() >= 5 {
+                break;
+            }
+        }
+    }
+    if paths.len() < 2 {
+        return Err((500, "模型没有给出有效路径，请重试".into()));
+    }
+    let evaluation = json!({
+        "v": 2,
+        "rev": graph.get("contentRev").and_then(|r| r.as_u64()).unwrap_or(0),
+        "structure": structure_of(&graph),
+        "at": now_iso(),
+        "core": clamp_detail(out.get("core").unwrap_or(&Value::Null)),
+        "paths": paths
+    });
+    // 只覆盖 evaluations 这一个字段，且基于磁盘最新图写。
+    // 评估期间外部 AI 可能加过节点，整份快照写回会把它们抹掉。
+    {
+        let _guard = state.write_lock.lock().unwrap();
+        let mut latest = crate::store::read_json_file(&gp)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| graph.clone());
+        latest["evaluations"] = evaluation.clone();
+        latest["updatedAt"] = json!(now_iso());
+        write_json_atomic(&gp, &latest).map_err(|e| (500, e))?;
+    }
+    Ok(json!({ "ok": true, "evaluation": evaluation }))
+}
+
 
 // ---------- AI 对话修改 ----------
 
@@ -441,7 +1344,11 @@ fn add_children(nodes: &mut Vec<Value>, parent_id: &str, children: &Value) -> us
 }
 
 /// 执行对话修改 actions，返回（修改数, 跳过说明）
-fn execute_chat_actions(graph: &mut Value, actions: &Value) -> (usize, Vec<String>) {
+fn execute_chat_actions(
+    state: &AppState,
+    graph: &mut Value,
+    actions: &Value,
+) -> (usize, Vec<String>) {
     let mut changes = 0usize;
     let mut notes: Vec<String> = Vec::new();
     let empty = vec![];
@@ -508,7 +1415,7 @@ fn execute_chat_actions(graph: &mut Value, actions: &Value) -> (usize, Vec<Strin
                 notes.push(format!("第{}条 delete 被跳过：节点不存在或是根节点", i + 1));
                 continue;
             }
-            let mut doomed: Vec<String> = vec![id];
+            let mut doomed: Vec<String> = vec![id.clone()];
             let mut grown = true;
             while grown {
                 grown = false;
@@ -524,10 +1431,27 @@ fn execute_chat_actions(graph: &mut Value, actions: &Value) -> (usize, Vec<Strin
                     }
                 }
             }
-            nodes.retain(|n| {
-                let nid = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                !doomed.iter().any(|d| d == nid)
-            });
+            // 与 /api/graph/delete 一致：删除前先存回收站，用户能恢复。
+            // nodes 的可变借用到这里已经用完，可以再借整张图取子树记录。
+            if let Some((rec_nodes, root_label, parent_id, parent_label)) =
+                crate::store::subtree_records(graph, &id)
+            {
+                let _ = crate::store::trash_save(
+                    state,
+                    json!({
+                        "type": "subtree", "topic": state.current_topic(),
+                        "nodeId": id, "rootLabel": root_label,
+                        "parentId": parent_id, "parentNodeLabel": parent_label,
+                        "nodes": rec_nodes, "deletedAt": now_iso()
+                    }),
+                );
+            }
+            if let Some(arr) = graph.get_mut("nodes").and_then(|n| n.as_array_mut()) {
+                arr.retain(|n| {
+                    let nid = n.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    !doomed.iter().any(|d| d == nid)
+                });
+            }
             changes += 1;
         }
     }
@@ -576,7 +1500,14 @@ fn build_chat_messages(graph: &Value, message: &str, history: &Value) -> Vec<Val
     msgs
 }
 
-pub fn chat(state: &AppState, body: &Value) -> Result<Value, (u16, String)> {
+pub fn chat(
+    state: &AppState,
+    body: &Value,
+    allow_external: bool,
+) -> Result<Value, (u16, String)> {
+    if !allow_external && external_present(state) {
+        return Err((409, GUARDED_MSG.into()));
+    }
     let message = body
         .get("message")
         .and_then(|m| m.as_str())
@@ -628,13 +1559,28 @@ fn chat_inner(
         .chars()
         .take(800)
         .collect();
-    let (changes, notes) = execute_chat_actions(graph, parsed.get("actions").unwrap_or(&Value::Null));
-    if changes > 0 {
-        graph["updatedAt"] = json!(now_iso());
+    let actions = parsed.get("actions").cloned().unwrap_or(Value::Null);
+    // 写盘段：拿写锁 → 重新读磁盘最新图 → 在最新图上重放 actions。
+    // 生成期间外部 AI 可能已经改过这张图（外部模型优先级最高），
+    // 直接写旧快照会把它的改动整片覆盖掉。
+    let (changes, notes, node_count) = {
+        let _guard = state.write_lock.lock().unwrap();
         let gp = state.current_graph_path();
-        write_json_atomic(&gp, graph).map_err(|e| (500, e))?;
-    }
-    let node_count = graph.get("nodes").and_then(|n| n.as_array()).map(|a| a.len()).unwrap_or(0);
+        let mut latest = crate::store::read_json_file(&gp)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| graph.clone());
+        let (changes, notes) = execute_chat_actions(state, &mut latest, &actions);
+        if changes > 0 {
+            latest["updatedAt"] = json!(now_iso());
+            write_json_atomic(&gp, &latest).map_err(|e| (500, e))?;
+        }
+        let n = latest
+            .get("nodes")
+            .and_then(|n| n.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        (changes, notes, n)
+    };
     Ok(json!({
         "ok": true,
         "reply": reply + if notes.is_empty() { String::new() } else { format!("（部分操作被跳过：{}）", notes.join("；")) }.as_str(),
@@ -643,6 +1589,96 @@ fn chat_inner(
     }))
 }
 
-// 保持 Path 导入使用（call_llm_json 参数类型）
-#[allow(dead_code)]
-fn _path_used(_p: &Path) {}
+#[cfg(test)]
+mod chat_trash_tests {
+    use super::*;
+
+    fn temp_state(label: &str, graph: Value) -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "smt_chat_{label}_{}",
+            crate::store::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(dir.join("topics"));
+        std::fs::write(dir.join("current.txt"), "测试").unwrap();
+        write_json_atomic(&dir.join("topics").join("测试.json"), &graph).unwrap();
+        (AppState::new(dir.clone()), dir)
+    }
+
+    /// 对话里的 delete 与 /api/graph/delete 必须同语义：删掉的子树能恢复。
+    #[test]
+    fn chat_delete_goes_to_trash() {
+        let (state, dir) = temp_state(
+            "trash",
+            json!({"topic":"测试","nodes":[
+                {"id":"root","parent":null,"label":"根"},
+                {"id":"a","parent":"root","label":"甲"},
+                {"id":"a1","parent":"a","label":"甲一"},
+                {"id":"b","parent":"root","label":"乙"}
+            ]}),
+        );
+        let mut graph = crate::store::read_json_file(&state.current_graph_path())
+            .unwrap()
+            .1;
+        let (changes, notes) =
+            execute_chat_actions(&state, &mut graph, &json!([{"op":"delete","node":"a"}]));
+        assert_eq!(changes, 1);
+        assert!(notes.is_empty(), "notes={notes:?}");
+
+        let ids: Vec<&str> = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["root", "b"], "a 及其子节点都应删除");
+
+        let trash = crate::store::trash_list(&state);
+        assert_eq!(trash.len(), 1, "必须留下一条回收站记录");
+        assert_eq!(trash[0]["type"], json!("subtree"));
+        assert_eq!(trash[0]["count"], json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod struct_tests {
+    use super::*;
+
+    /// 切换结构会整块换内容：必须刷新 updatedAt 并递增 contentRev，
+    /// 否则主题列表时间显示为空、评估结果也不会失效。
+    #[test]
+    fn switchstruct_stamps_updated_at_and_bumps_rev() {
+        let dir = std::env::temp_dir().join(format!(
+            "smt_struct_{}",
+            crate::store::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(dir.join("topics"));
+        std::fs::write(dir.join("current.txt"), "测试").unwrap();
+        let graph = json!({
+            "topic":"测试","structure":"tree","contentRev":3,
+            "diverge":"balanced","divergeLevel":50,"depth":3,
+            "createdAt":"2026-01-01T00:00:00.000Z",
+            "nodes":[{"id":"root","parent":null,"label":"根"}],
+            "structVersions":{"chain":{"depth":3,"layers":[],"nodes":[
+                {"id":"root","parent":null,"label":"根"},
+                {"id":"n1","parent":"root","label":"一"}
+            ]}}
+        });
+        write_json_atomic(&dir.join("topics").join("测试.json"), &graph).unwrap();
+        let state = AppState::new(dir.clone());
+
+        let v = gen_switchstruct(&state, &json!({"topic":"测试","structure":"chain"})).unwrap();
+        assert_eq!(v["switched"], json!(true));
+
+        let g = crate::store::read_json_file(&state.current_graph_path())
+            .unwrap()
+            .1;
+        assert_eq!(g["structure"], json!("chain"));
+        assert_eq!(g["contentRev"], json!(4), "内容换了，rev 必须 +1");
+        assert!(
+            g.get("updatedAt").and_then(|u| u.as_str()).is_some(),
+            "必须写 updatedAt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

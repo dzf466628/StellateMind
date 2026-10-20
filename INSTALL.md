@@ -2,40 +2,49 @@
 
 ## 需要什么
 
-只有一个前提：**Node.js**（v18+，实测 v24）。零第三方依赖，不需要联网，不需要 API Key——生成内容的是对话里的大模型本身。
+一台 Windows 10/11 电脑，以及 **WebView2 运行时**（Windows 11 自带；Windows 10 如果没装过，装一次
+Microsoft Edge WebView2 Runtime 即可）。
 
-## 装到哪
+不需要 Node.js，不需要 API Key，不需要联网。生成内容的是你接上的那个 AI。
 
-把 `stellate-mind` 整个文件夹放进任意一个「技能目录」即可，文件夹名必须保持 `stellate-mind`（要和 `SKILL.md` 里 `name:` 一致，否则加载器认不出来）：
+## 怎么装
 
-| 环境 | 放置位置 |
-| --- | --- |
-| DSH | `~/.dsh/skills/stellate-mind/` |
-| 豆包 / 其它 agent | 该 agent 的 skills 目录（例如 `.user_skills/stellate-mind/`） |
-| 只想本地跑看板 | 放桌面等任意位置都行，直接进目录起服务 |
+把整个 `StellateMind` 文件夹放到任意位置（桌面、D 盘都行），双击 `StellateMind.exe`。
+文件夹可以改名、可以移动——数据存在 `%APPDATA%\com.stellatemind.app`，与程序位置无关。
 
-> 放在桌面也可以：技能目录如果支持符号链接 / junction，就能让「技能目录里的 stellate-mind」直接指向桌面这份，两边共享同一份数据，改一次两边都生效。
+- 第一次启动会自动写入一个 9 节点的示例主题，直接能看到效果。
+- 点窗口右上角 × 只是**收进托盘**，服务继续跑；真退出用托盘菜单「退出」。
+- 重复双击 exe 不会开第二个窗口，只会把已有窗口提到前台。
 
-## 第一次使用
+## 让 AI 接上
 
-```powershell
-cd <stellate-mind 所在目录>
-node preflight.js --dir .        # 环境自检：只读，退出码 0 = 可以开工
-node serve.js                    # 启动看板，默认 http://127.0.0.1:3210
-```
+1. 点界面右上角的状态灯。
+2. 复制弹窗里的「AI 连接命令」，粘给任意 AI 会话（WorkBuddy / DSH / 豆包…）。
+3. 如果那个宿主支持子智能体 / 后台任务，再点「复制值守子智能体指令」，把整段派给它。
 
-浏览器打开 <http://127.0.0.1:3210> 就能看到 3D 神经球。Windows 上也可以双击 `scripts\start.bat`，或用 `scripts\start.ps1 -Force`（自动停旧进程再起新的）。
+之后你在界面上右键节点「让 AI 展开」，请求就进队列，值守的 AI 处理完界面自动刷新。
+
+MCP 客户端（Claude Desktop / Cursor 等）也可以直接接：设置 → MCP，复制配置里的
+`mcpServers` 段，命令是 `StellateMind.exe --mcp`。
 
 ## 数据在哪
 
-`topics/<主题>.json` 是每个主题的数据，`current.txt` 记住当前主题——首次运行会自动创建。
+`%APPDATA%\com.stellatemind.app`：
 
-这个包里预置了一个**示例主题**（`topics/demo.json`，9 个节点）方便你立刻看到效果，直接删掉换成自己的就行。想验证一切正常：
+- `topics\<主题>.json`：每个主题的图数据
+- `current.txt`：当前主题
+- `pending.jsonl`：生成请求队列
+- `llm.json`：兜底模型配置
+
+备份就是复制这个目录；换机器把它整个拷过去即可。
+
+## 卸载
+
+删掉程序文件夹，再删掉 `%APPDATA%\com.stellatemind.app`（不删则保留全部脑图数据）。
+
+## 自己构建（可选）
 
 ```powershell
-node test.js                     # 回归测试，110 项；只在临时目录跑，不碰你的数据
+cargo build --release --manifest-path src-tauri\Cargo.toml
+# 产物在 src-tauri\target\release\StellateMind.exe，复制到根目录即可
 ```
-
-## 让 AI 真正动起来
-
-光起服务只是有了看板；让 AI 参与需要把 `SKILL.md` 装进技能目录（见上表）。装好之后，用户在看板上右键节点点「让 AI 展开」，请求就进了 `pending.jsonl`，AI 按 `SKILL.md` 里的流程读队列、生成、用 `process-queue.js` 写回，界面 2 秒后自动刷新。
