@@ -13,6 +13,7 @@ fn main() {
     // cargo 不会重跑 build.rs，desktop-dist 会一直是旧版
     println!("cargo:rerun-if-changed=../index.html");
     println!("cargo:rerun-if-changed=../vendor/three.min.js");
+    println!("cargo:rerun-if-changed=../vendor/app-icon.png");
 
     fs::create_dir_all(dist.join("vendor")).expect("创建 desktop-dist/vendor 失败");
 
@@ -23,6 +24,9 @@ fn main() {
     }
     fs::copy(root.join("vendor/three.min.js"), dist.join("vendor/three.min.js"))
         .expect("复制 vendor/three.min.js 失败");
+    // 「关于」卡片的应用图标
+    fs::copy(root.join("vendor/app-icon.png"), dist.join("vendor/app-icon.png"))
+        .expect("复制 vendor/app-icon.png 失败");
     // 顶栏 logo / favicon / apple-touch-icon（新前端引用 3 处）
     fs::copy(root.join("StellateMind.png"), dist.join("StellateMind.png"))
         .expect("复制 StellateMind.png 失败");

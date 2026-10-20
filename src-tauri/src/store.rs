@@ -43,6 +43,8 @@ pub struct AppState {
     current: Mutex<String>,
     /// queue/consume 写回互斥：tiny_http 多 worker 下保证写回串行
     pub write_lock: Mutex<()>,
+    /// 自动更新状态机（updater.rs 维护，/api/update/status 暴露给前端）
+    pub update: Mutex<Value>,
 }
 
 impl AppState {
@@ -55,6 +57,10 @@ impl AppState {
             data_dir,
             current: Mutex::new(current),
             write_lock: Mutex::new(()),
+            update: Mutex::new(json!({
+                "phase": "idle", "checking": false, "available": false,
+                "version": null, "url": null, "lastResult": null, "message": ""
+            })),
         }
     }
 
@@ -518,6 +524,36 @@ pub fn write_session(state: &AppState, open: bool, source: &str, lived_ms: u128)
     let _ = write_text_atomic(&state.session_path(), &rec.to_string());
 }
 
+/// busy 心跳的 RAII 守卫：无论正常返回还是线程 panic，Drop 都会把 busy 复位。
+/// 原实现是手写成对调用，panic 时「生成中」会残留到 120 秒保鲜期结束。
+pub struct BusyGuard<'a> {
+    state: &'a AppState,
+    source: &'static str,
+}
+
+impl<'a> BusyGuard<'a> {
+    pub fn new(state: &'a AppState, source: &'static str) -> Self {
+        write_heartbeat(state, true, source);
+        BusyGuard { state, source }
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        write_heartbeat(self.state, false, self.source);
+    }
+}
+
+/// 当前是否有生成占用（同步生成 / 兜底线程）。看板「待办任务」据此标注「处理中」。
+pub fn busy_now(state: &AppState) -> bool {
+    let now = now_ms();
+    let (t1, b1, _) = read_heartbeat_file(&state.heartbeat_path());
+    let (t2, b2, _) = read_heartbeat_file(&state.heartbeat_builtin_path());
+    (b1 && t1 > 0 && now.saturating_sub(t1) < BUSY_HOLD_MS)
+        || (b2 && t2 > 0 && now.saturating_sub(t2) < BUSY_HOLD_MS)
+        || GENERATING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn agent_status(state: &AppState, port: u16) -> Value {
     let now = now_ms();
 
@@ -534,7 +570,10 @@ pub fn agent_status(state: &AppState, port: u16) -> Value {
     let ext_age = age_of(ext_last);
     let bi_age = age_of(bi_last);
 
-    let ext_present = external_present(state);
+    // 只有用户手动选了「外部 AI」，外部心跳才参与状态判定；
+    // 选了内置/自定义时，外部残留心跳不能让状态灯显示「在线/没在取任务」。
+    let ext_present =
+        crate::llm::engine_mode(&state.data_dir) == "external" && external_present(state);
     let ext_busy_held = ext_busy && ext_last > 0 && ext_age < BUSY_HOLD_MS && ext_present;
     // 外部在场时不看内置模型的 busy：内置让路后心跳会停，残留的 busy=true
     // 会让灯在 120 秒里一直显示「生成中」（黄），和外部在线打架。
@@ -2201,6 +2240,8 @@ mod poll_tests {
         let dir = std::env::temp_dir().join(format!("smt_poll_{}", now_ms()));
         let _ = fs::create_dir_all(&dir);
         let state = AppState::new(dir.clone());
+        // 这条链路模拟「用户选了外部 AI」：只有这个模式下外部心跳才参与状态判定
+        crate::llm::set_engine(&dir, "external");
 
         write_heartbeat(&state, false, "http");            // 刚探活：人还连着
         append_jsonl(&state.queue_path(), &json!({"id":"q1","type":"expand"})).unwrap();

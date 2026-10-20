@@ -7,8 +7,10 @@ mod brainstorm;
 mod llm;
 mod mcp;
 mod server;
+mod stats;
 mod store;
 mod tray;
+mod updater;
 
 use store::AppState;
 
@@ -58,6 +60,11 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             store::seed_if_empty(&data_dir);
             llm::seed_config(&data_dir);
+            // 自愈：引擎=内置模型时兜底开关必须是开的（内置模型就是兜底模型）。
+            // 老版本从「外部 AI」切回来可能留下 enabled=false，这里纠正一次。
+            if llm::engine_mode(&data_dir) == "builtin" && !llm::is_enabled(&data_dir) {
+                let _ = llm::set_enabled(&data_dir, true);
+            }
 
             let state = std::sync::Arc::new(AppState::new(data_dir));
             // 上次运行遗留的 pending 一定是死标记（进程已经重启过，没人会再来写回）：
@@ -76,13 +83,21 @@ pub fn run() {
             // 兜底大模型值守：无外部 AI 接入时自动消费生成队列
             llm::spawn_fallback(std::sync::Arc::clone(&state));
 
+            // 启动后静默检查一次更新：发现新版本由前端轮询提示（--mcp 模式不会走到这里）
+            updater::spawn_startup_check(std::sync::Arc::clone(&state));
+
+            // 使用统计探针：start 上报 + 60 秒心跳；退出上报挂在托盘「退出」（--mcp 模式不上报）
+            stats::init(&state.data_dir);
+
             // 常驻进程不能只靠重启清 pending：外部 AI 中途掉线时，
-            // 定时把「没人能写回且已超时」的流光标记收掉（见 store::clear_stale_pending）
+            // 定时把「没人能写回且已超时」的流光标记收掉（见 store::clear_stale_pending）；
+            // 同时巡查生成锁：持锁但长期无进度 = 请求悬挂/线程已死，强制释放
             {
                 let janitor = std::sync::Arc::clone(&state);
                 std::thread::spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_secs(10));
                     store::clear_stale_pending(&janitor, false);
+                    brainstorm::generation_watchdog();
                 });
             }
 

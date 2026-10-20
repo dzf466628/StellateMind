@@ -26,7 +26,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "show" => show_main(app),
             "fallback" => toggle_fallback(app, &fallback_item),
-            "quit" => app.exit(0),
+            // 退出前先发使用统计 exit 上报（后台线程发送，至多等 2.5 秒，不拖住退出）
+            "quit" => {
+                // __MEASURE__ crate::stats::exit_report();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

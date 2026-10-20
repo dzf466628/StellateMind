@@ -131,6 +131,47 @@ pub fn is_enabled(data_dir: &Path) -> bool {
     load_config(data_dir).is_some()
 }
 
+/// 生成引擎（用户在看板上选的，持久化在 llm.json 的 engine 字段）：
+///   builtin  = 内置模型（无外部 AI 时自动接管，外部 AI 在场也让路？不——见下）
+///   custom   = 自定义供应商（前端请求体携带 llm 覆盖，走本机同步生成）
+///   external = 外部 AI（内置完全让路，队列只等外部 AI）
+/// 默认 builtin：开箱即用。**这是「该不该让路给外部 AI」的唯一判据**。
+pub fn engine_mode(data_dir: &Path) -> String {
+    let v = read_json_file(&config_path(data_dir)).map(|(_, v)| v);
+    let raw = v
+        .as_ref()
+        .and_then(|x| x.get("engine"))
+        .and_then(|e| e.as_str())
+        .unwrap_or("builtin");
+    match raw {
+        "external" | "custom" => raw.to_string(),
+        _ => "builtin".to_string(),
+    }
+}
+
+pub fn set_engine(data_dir: &Path, mode: &str) -> bool {
+    if !matches!(mode, "builtin" | "external" | "custom") {
+        return false;
+    }
+    let path = config_path(data_dir);
+    let mut v = read_json_file(&path).map(|(_, v)| v).unwrap_or_else(|| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("engine".into(), json!(mode));
+        // 内置模型就是兜底模型：选内置必须同时把兜底开关打开，
+        // 否则会出现「选着内置模型，状态灯却说已关闭」的矛盾状态
+        if mode == "builtin" {
+            obj.insert("enabled".into(), json!(true));
+        }
+    }
+    write_text_atomic(&path, &serde_json::to_string_pretty(&v).unwrap().as_str()).is_ok()
+}
+
+/// 「外部 AI 接管」的唯一判据：用户选了外部 AI **且**确实有外部值守在场。
+/// 选了内置 / 自定义时，哪怕还有旧的外部心跳，内置也不让路。
+pub fn external_takes_over(state: &AppState) -> bool {
+    engine_mode(&state.data_dir) == "external" && external_present(state)
+}
+
 /// 值守线程：让路规则 + 幂等消费
 pub fn spawn_fallback(state: Arc<AppState>) {
     std::thread::spawn(move || loop {
@@ -141,9 +182,19 @@ pub fn spawn_fallback(state: Arc<AppState>) {
             continue;
         };
 
-        // 外部 AI 接上看板（MCP/HTTP 值守通道在场）→ 内置模型完全让路：
-        // 不抢队列、不调模型、不写心跳。兜底只在没人值守时才干活。
-        if external_present(&state) {
+        // 内置 / 自定义引擎下，生成本来就是同步直调，队列只是「待办清单」：
+        // 不自动消费。旧版本（外部模式）遗留在队列里的任务不会自己跑起来——
+        // 必须用户明确处理（删除，或切到外部 AI 交给值守），否则会出现
+        // 「明明没点生成，却自己开始生成」。
+        if engine_mode(&state.data_dir) != "external" {
+            write_heartbeat(&state, false, FALLBACK_SOURCE);
+            std::thread::sleep(Duration::from_millis(POLL_MS * 4));
+            continue;
+        }
+
+        // 用户选了「外部 AI」且外部值守在场 → 内置完全让路：
+        // 不抢队列、不调模型、不写心跳。
+        if external_takes_over(&state) {
             std::thread::sleep(Duration::from_millis(POLL_MS));
             continue;
         }
@@ -162,17 +213,20 @@ pub fn spawn_fallback(state: Arc<AppState>) {
 
         match read_queue_head(&state) {
             Some(job) => {
-                write_heartbeat(&state, true, FALLBACK_SOURCE);
-                let result = generate_and_consume(&state, &cfg, &job);
-                write_heartbeat(&state, false, FALLBACK_SOURCE);
+                // busy 心跳用 RAII 守卫：任务线程 panic 也能把「生成中」复位，
+                // 否则状态灯会在 120 秒内一直显示生成中，看起来像「没人点也在生成」
+                let result = {
+                    let _busy = crate::store::BusyGuard::new(&state, FALLBACK_SOURCE);
+                    generate_and_consume(&state, &cfg, &job)
+                };
                 if let Err(e) = result {
                     log_error(&state, &format!("{e}"));
                     std::thread::sleep(Duration::from_millis(FAIL_BACKOFF_MS));
                 }
             }
             None => {
-                // 空闲时也只在没人值守时才写心跳，免得把外部刚写的「在线」冲掉
-                if !external_present(&state) {
+                // 空闲心跳：只在「不是外部 AI 接管」时写，免得把外部刚写的「在线」冲掉
+                if !external_takes_over(&state) {
                     write_heartbeat(&state, false, FALLBACK_SOURCE);
                 }
                 std::thread::sleep(Duration::from_millis(POLL_MS));
@@ -209,9 +263,10 @@ fn generate_and_consume(
     cfg: &LlmConfig,
     job: &Value,
 ) -> Result<(), String> {
-    // 二次确认：从「读到队列头」到「真正调模型」之间，外部 AI 可能刚刚接上。
-    // 外部模型优先级最高，此时立刻放弃，不烧 token、不产出内容，也不记为错误。
-    if external_present(state) {
+    // 二次确认：从「读到队列头」到「真正调模型」之间，用户可能刚切到外部 AI。
+    // 只有「用户选了外部 AI 且外部确实在场」才放弃；选了内置/自定义就必须消费，
+    // 否则这条任务会被反复读起来又放回去，待办永远攒着不动。
+    if external_takes_over(state) {
         return Ok(());
     }
     let job_type = job.get("type").and_then(|t| t.as_str()).unwrap_or("");

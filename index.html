@@ -168,6 +168,30 @@
   .tm-meta{font-size:10.5px;color:var(--faint);white-space:nowrap;flex:none}
   .agent-status.clickable{cursor:pointer}
   .agent-status.clickable:hover{border-color:var(--accent);color:var(--text)}
+  /* 待办任务 chip（内置/自定义引擎 + 队列非空时出现） */
+  .queuechip{display:none;align-items:center;gap:5px;background:var(--panel);border:1px solid rgba(245,158,11,.5);
+    border-radius:999px;padding:4px 11px;font-size:11.5px;color:#fbbf24;cursor:pointer;flex:none}
+  .queuechip.show{display:inline-flex}
+  .queuechip b{color:#fde68a;font-weight:700}
+  .queuechip:hover{border-color:#f59e0b}
+  body.light .queuechip{background:#FFF7E0;color:#946200}
+  body.light .queuechip b{color:#946200}
+  /* 值守面板里的待办任务列表 */
+  .cb-tasks{margin:4px 0 10px;border-top:1px solid rgba(96,168,216,.18);padding-top:9px}
+  .cb-tasks-head{font-size:11.5px;color:var(--faint);margin-bottom:6px}
+  .cb-task{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);padding:5px 0;
+    border-bottom:1px dashed rgba(96,168,216,.14)}
+  .cb-task .t-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cb-task .t-st{font-size:11px;padding:1px 7px;border-radius:999px;flex:none}
+  .cb-task .t-st.wait{background:rgba(148,163,184,.18);color:#94a3b8}
+  .cb-task .t-st.run{background:rgba(245,158,11,.18);color:#f59e0b}
+  .cb-task .t-del{flex:none;background:none;border:1px solid rgba(96,168,216,.3);color:var(--muted);
+    border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer}
+  .cb-task .t-del:hover{border-color:#ef4444;color:#fca5a5}
+  .cb-empty{font-size:12px;color:var(--faint);padding:4px 0}
+  body.light .cb-tasks{border-color:#E4E6F0}
+  body.light .cb-task{color:#2A2E44;border-color:#EDEDF5}
+  body.light .cb-task .t-del{border-color:#D8DAE8;color:#5A5F7A}
   .connectbox{position:fixed;right:18px;top:52px;z-index:40;width:min(440px,84vw);display:none;
     background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:11px 12px;
     backdrop-filter:blur(14px);box-shadow:0 12px 34px rgba(0,0,0,.55)}
@@ -182,6 +206,11 @@
     border-radius:8px;padding:5px 11px;font-size:11.5px;cursor:pointer}
   .connectbox button.primary{background:rgba(96,168,216,.34);border-color:var(--accent)}
   .connectbox button:hover{border-color:var(--accent)}
+  .connectbox .cb-modelrow{display:flex;align-items:center;gap:8px;margin:2px 0 10px}
+  .connectbox .cb-mlabel{font-size:11.5px;color:var(--faint);flex-shrink:0}
+  .connectbox select.cb-model{flex:1;min-width:0;background:#0D0F1A;border:1px solid rgba(96,168,216,.3);
+    border-radius:8px;color:#EEECFF;font-size:12.5px;padding:7px 9px;outline:none;font-family:inherit;cursor:pointer}
+  .connectbox select.cb-model:hover{border-color:var(--accent)}
 
   /* 问号按钮：正方形、贴在筛选栏正上方；悬停时快捷键说明从右侧滑出（不撑高按钮） */
   .hintbar{position:fixed;left:10px;top:96px;z-index:19;width:50px;height:50px;box-sizing:border-box;
@@ -423,6 +452,7 @@
     </div>
     <div class="chip struct-chip" id="structChip" title="当前主题的结构模式（新建时可在表单中切换）"></div>
     <div class="agent-status" id="agentStatus"><span class="adot"></span><span class="atxt">AI 检测中</span></div>
+    <div class="queuechip" id="queueChip" title="待办任务（点击查看 / 删除）">待办 <b id="queueChipN">0</b></div>
     <div class="vswitch">
       <div class="vopt on" data-v="neural">神经球</div>
       <div class="vopt" data-v="mindmap">导图 <span class="vcaret">▾</span></div>
@@ -603,9 +633,50 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     display:flex;align-items:center;justify-content:center;padding:0}
   .topicon:hover{background:rgba(96,168,216,.24);color:#fff}
 
-  /* ---------- 设置/回收站行 ---------- */
-  .setrow{display:flex;justify-content:space-between;align-items:center;padding:11px 2px;
-    border-bottom:1px solid rgba(96,168,216,.12);color:#D8D4F0;font-size:13.5px}
+  /* ---------- 设置面板（新版：分组 / 图标行 / 开关 / 关于） ---------- */
+  .set-group{font-size:11px;letter-spacing:.12em;color:#8E8AA8;margin:16px 2px 8px;font-weight:600}
+  .setrow{display:flex;align-items:center;gap:12px;width:100%;box-sizing:border-box;text-align:left;
+    padding:11px 12px;margin-bottom:8px;border-radius:11px;cursor:pointer;font-size:13px;color:#D8D4F0;
+    background:rgba(96,168,216,.06);border:1px solid rgba(96,168,216,.14);
+    transition:background .12s,border-color .12s;font-family:inherit}
+  .setrow:hover{background:rgba(96,168,216,.13);border-color:rgba(96,168,216,.32)}
+  .set-ico{width:30px;height:30px;border-radius:8px;flex-shrink:0;display:flex;align-items:center;justify-content:center;
+    background:rgba(96,168,216,.14);color:#8FC3E8}
+  .set-ico svg{width:16px;height:16px;display:block}
+  .set-txt{flex:1;min-width:0}
+  .set-txt b{display:block;font-size:13.5px;color:#EDE9FF;font-weight:600}
+  .set-txt i{display:block;font-style:normal;font-size:11.5px;color:#8E8AA8;margin-top:2px;line-height:1.45}
+  .set-arrow{flex-shrink:0;color:#8E8AA8;display:flex}
+  .set-arrow svg{width:14px;height:14px}
+  .set-foot{margin-top:12px;font-size:11.5px;color:#8E8AA8;text-align:center}
+  .set-footrow{display:flex;justify-content:space-between;align-items:center;margin-top:18px}
+  .set-footbtns{display:flex;gap:8px}
+  .set-footbtns .cm-btn{padding:7px 14px;font-size:12.5px}
+  .set-update-hint{display:none;font-size:11.5px;color:#8E8AA8;margin-top:8px;text-align:center}
+  .set-update-hint.on{display:block}
+  .about-card{width:min(520px,92vw);text-align:left}
+  .about-head{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+  .about-icon{width:56px;height:56px;border-radius:14px;flex-shrink:0;object-fit:contain}
+  .about-name{font-size:19px;font-weight:700;color:#F3F1FF;display:flex;align-items:center;gap:9px}
+  .about-badge{font-size:11.5px;font-weight:600;color:#fff;background:#4898D8;border-radius:20px;padding:3px 10px;letter-spacing:.02em}
+  .about-en{font-size:11.5px;color:#8E8AA8;margin-top:3px;letter-spacing:.04em}
+  .about-desc{font-size:12.5px;color:#C9C4E4;line-height:1.75}
+  .about-sep{height:1px;background:rgba(96,168,216,.18);margin:14px 0}
+  .about-h{font-size:12.5px;font-weight:600;color:#EDE9FF;margin:10px 0 6px}
+  .about-p{font-size:12px;color:#A5A0C2;line-height:1.75}
+  .about-list{margin:4px 0 0;padding-left:18px;font-size:12px;color:#A5A0C2;line-height:1.9}
+  .about-list b{color:#D8D4F0;font-weight:600}
+  .about-contact{font-size:12px;color:#8E8AA8;text-align:center;line-height:1.8}
+  .about-contact a{color:#8FC3E8;cursor:pointer;text-decoration:none}
+  .about-contact a:hover{text-decoration:underline}
+  .sw{position:relative;width:38px;height:21px;flex-shrink:0}
+  .sw input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer;z-index:1}
+  .sw-knob{display:block;width:38px;height:21px;border-radius:21px;background:rgba(96,168,216,.18);
+    border:1px solid rgba(96,168,216,.35);transition:.15s;position:relative;box-sizing:border-box}
+  .sw-knob::after{content:'';position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;
+    background:#8FC3E8;transition:.15s}
+  .sw input:checked + .sw-knob{background:#4898D8;border-color:#4898D8}
+  .sw input:checked + .sw-knob::after{left:19px;background:#fff}
   .trashlist{max-height:52vh;overflow:auto;margin:6px 0}
   .trash-item{display:flex;align-items:center;gap:8px;padding:9px 2px;border-bottom:1px solid rgba(96,168,216,.1);font-size:12.5px;color:#D8D4F0}
   .trash-item b{color:#EDE9FF}
@@ -682,6 +753,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   body.light .tm-item.on{background:#EFEBFF}
   body.light .tm-item.on .tm-name{color:#6D28D9}
   body.light .connectbox{background:#fff;color:#2A2E44}
+  body.light .connectbox select.cb-model{background:#F5F6FB;border-color:#DDE0EE;color:#2A2E44}
   body.light .editbox{background:#fff;border-color:#E0DEF5}
   body.light .eb-title{color:#191B2E}
   body.light .editInput{background:#F5F6FB;color:#2A2E44;border-color:#DDE0EE}
@@ -719,6 +791,25 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   body.light .emptyhint{color:#7A7F99;text-shadow:none}
   body.light .agent-status .atxt{color:#5A5F7A}
   body.light .setrow{color:#2A2E44}
+  /* 亮色：新版设置面板 / 关于卡片 */
+  body.light .setrow{background:#F6F6FB;border-color:#E4E4F0;color:#2A2E44}
+  body.light .setrow:hover{background:#EFEDFA;border-color:#C9D8EE}
+  body.light .set-txt b{color:#191B2E}
+  body.light .set-txt i,body.light .set-group,body.light .set-foot{color:#8A8FAB}
+  body.light .set-ico{background:#E5EFFA;color:#3060A8}
+  body.light .set-arrow{color:#9AA0B8}
+  body.light .sw-knob{background:#E4E4F0;border-color:#D4D4E4}
+  body.light .sw-knob::after{background:#fff}
+  body.light .sw input:checked + .sw-knob{background:#4898D8;border-color:#4898D8}
+  body.light .about-ver{color:#8A8FAB}
+  body.light .about-name{color:#191B2E}
+  body.light .about-en,body.light .about-p,body.light .about-contact{color:#8A8FAB}
+  body.light .about-desc{color:#4A4F68}
+  body.light .about-sep{background:#E8E8F2}
+  body.light .about-h{color:#2A2E44}
+  body.light .about-list{color:#5A5F7A}
+  body.light .about-list b{color:#2A2E44}
+  body.light .about-contact a{color:#3060A8}
   body.light .flabel{color:#1F2338;background:rgba(255,255,255,.93);border-color:rgba(90,100,140,.42);
     box-shadow:0 2px 10px rgba(30,40,80,.18);text-shadow:none}
   body.light .flabel.root{color:#4C1D95;background:#F3EFFF;border-color:rgba(48,96,168,.5);
@@ -991,14 +1082,72 @@ body.light .genwait{background:rgba(243,245,250,.92)}
 </div>
 
 <div class="setupwrap" id="setWrap">
-  <div class="setupcard" style="width:min(420px,92vw)">
+  <div class="setupcard" style="width:min(440px,92vw)">
     <div class="su-title">设置</div>
-    <div class="setrow"><span>记住筛选状态（刷新不重置）</span><input type="checkbox" id="setRemember" style="width:17px;height:17px;accent-color:#4898D8"></div>
-    <div class="setrow"><span>回收站（删除的主题与分支）</span><button class="cm-btn" id="openTrash" style="padding:6px 14px">打开</button></div>
-    <div class="setrow"><span>MCP 接入（Claude Desktop / Cursor / WorkBuddy）</span><button class="cm-btn" id="openMcp" style="padding:6px 14px">配置</button></div>
-    <div class="setrow"><span>模型接入（Key 只存本机浏览器）</span><button class="cm-btn" id="openLlm" style="padding:6px 14px">管理</button></div>
-    <div class="su-status" style="margin-top:14px">StellateMind 桌面版 · 数据与 AI 生成均在本机</div>
-    <div class="cmodal-actions"><button class="cm-btn" id="setClose">关闭</button></div>
+    <div class="su-sub">界面偏好 · AI 接入 · 本地数据管理</div>
+
+    <div class="set-group">通用</div>
+    <label class="setrow">
+      <span class="set-ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89"/><path d="M13.5 2.5v2.61h-2.61"/></svg></span>
+      <span class="set-txt"><b>记住筛选状态</b><i>刷新页面后保留当前的筛选与视图设置</i></span>
+      <span class="sw"><input type="checkbox" id="setRemember"><span class="sw-knob"></span></span>
+    </label>
+
+    <div class="set-group">AI 与工具</div>
+    <button class="setrow" id="openLlm" type="button">
+      <span class="set-ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.8l1.55 4.1 4.1 1.55-4.1 1.55L8 13.1 6.45 9 2.35 7.45l4.1-1.55z"/><path d="M12.9 11.4l.62 1.63 1.63.62-1.63.62-.62 1.63-.62-1.63-1.63-.62 1.63-.62z"/></svg></span>
+      <span class="set-txt"><b>模型接入</b><i>管理自定义供应商与 API Key，或查看当前使用的引擎</i></span>
+      <span class="set-arrow"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg></span>
+    </button>
+    <button class="setrow" id="openMcp" type="button">
+      <span class="set-ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 1.5v3M10.5 1.5v3"/><path d="M4 4.5h8v2.5a4 4 0 0 1-8 0z"/><path d="M8 11v3.5"/></svg></span>
+      <span class="set-txt"><b>MCP 接入</b><i>让 Claude Desktop、Cursor 等 AI 工具直连读写看板</i></span>
+      <span class="set-arrow"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg></span>
+    </button>
+
+    <div class="set-group">数据</div>
+    <button class="setrow" id="openTrash" type="button">
+      <span class="set-ico"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11"/><path d="M5.5 4V2.5h5V4"/><path d="M4.2 4l.7 9.5h6.2L11.8 4"/><path d="M6.6 7v3.5M9.4 7v3.5"/></svg></span>
+      <span class="set-txt"><b>回收站</b><i>已删除的主题与分支，可恢复或彻底清除</i></span>
+      <span class="set-arrow"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg></span>
+    </button>
+
+    <div class="set-footrow">
+      <div class="set-footbtns">
+        <button class="cm-btn" id="setCheckUpdate" type="button">检查更新</button>
+        <button class="cm-btn" id="openAbout" type="button">关于</button>
+      </div>
+      <button class="cm-btn" id="setClose">关闭</button>
+    </div>
+    <div class="set-update-hint" id="setUpdateHint"></div>
+    <div class="set-foot">StellateMind <span id="setVer">v1.1.7</span> · 数据与 AI 生成均在本地</div>
+  </div>
+</div>
+
+<div class="setupwrap" id="aboutWrap">
+  <div class="setupcard about-card">
+    <div class="about-head">
+      <img class="about-icon" src="vendor/app-icon.png" alt="StellateMind" onerror="this.style.display='none'">
+      <div class="about-headtext">
+        <div class="about-name">StellateMind <span class="about-badge" id="aboutVer">v1.1.7</span></div>
+        <div class="about-en">星芒脑图 · XINGMANG NAOTU</div>
+      </div>
+    </div>
+    <div class="about-desc">本地运行的 3D 神经球 / 2D 思维导图双视图头脑风暴看板——<br>把想法展开成一棵会呼吸的树，数据与 AI 生成全部在本机完成。</div>
+    <div class="about-sep"></div>
+    <div class="about-h">数据与隐私</div>
+    <div class="about-p">全部脑暴主题保存在本机数据目录，HTTP 服务只监听 127.0.0.1，不对外网开放。<br>仅在检查更新、调用模型服务时联网。</div>
+    <div class="about-h">使用的第三方开源组件</div>
+    <ul class="about-list">
+      <li><b>three.js r150</b> — MIT License — three.js authors</li>
+      <li><b>Tauri 2</b> — MIT / Apache-2.0 — Tauri Contributors</li>
+      <li><b>tiny_http</b> — MIT / Apache-2.0 — tiny-http contributors</li>
+      <li><b>reqwest / serde</b> — MIT / Apache-2.0 — 对应项目贡献者</li>
+      <li><b>Inno Setup 6</b> — Inno Setup License — Jordan Russell</li>
+    </ul>
+    <div class="about-sep"></div>
+    <div class="about-contact">联系 QQ：<a id="aboutQQ" title="点击复制">3140992714</a>（点击复制）　·　官网：<a href="https://duadu.cc" target="_blank" rel="noopener">duadu.cc</a></div>
+    <div class="cmodal-actions" style="justify-content:center"><button class="cm-btn" id="aboutClose">确定</button></div>
   </div>
 </div>
 
@@ -1170,9 +1319,62 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function activeLlm(){
     var st = getLlmStore();
     if(!st.active || st.active === 'builtin') return null;
+    // 明确选了内置 / 外部 AI：就算 localStorage 里还留着旧供应商，也不注入
+    if(st.engine === 'builtin' || st.engine === 'external') return null;
     var p = (st.providers || []).filter(function(x){ return x.id === st.active; })[0];
     if(!p || !p.baseUrl || !p.apiKey || !p.model) return null;
     return { baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model };
+  }
+  // 当前生效的生成引擎：'builtin' | 'external' | 'custom'
+  // 显式 engine 字段优先（值守面板下拉写入）；旧数据按 active + 服务端兜底开关推断
+  function engineKind(serverFallback){
+    var st = getLlmStore();
+    if(st.engine === 'external' || st.engine === 'builtin' || st.engine === 'custom') return st.engine;
+    if(st.active && st.active !== 'builtin'){
+      var p = (st.providers || []).filter(function(x){ return x.id === st.active; })[0];
+      if(p && p.baseUrl && p.apiKey && p.model) return 'custom';
+    }
+    return (serverFallback === false) ? 'external' : 'builtin';
+  }
+  function engineName(){
+    var st = getLlmStore();
+    if(st.active && st.active !== 'builtin'){
+      var p = (st.providers || []).filter(function(x){ return x.id === st.active; })[0];
+      if(p) return p.name || '自定义模型';
+    }
+    return '内置模型';
+  }
+  // 手动选择永远最高级：本地有明确选择时，一旦发现服务端记录不一致就重新推过去
+  // （老版本没写 engine 字段、或别的窗口改过，都靠这里自愈，绝不反向覆盖用户选择）
+  var lastEnginePush = 0;
+  function ensureEngineSync(serverEngine, serverFallback){
+    var st = getLlmStore();
+    var local = st.engine;
+    if(local !== 'builtin' && local !== 'external' && local !== 'custom') return;
+    var now = Date.now();
+    if(now - lastEnginePush < 4000) return;
+    if(serverEngine && serverEngine !== local){
+      lastEnginePush = now;
+      postEngine(local);
+      return;
+    }
+    // 内置模型就是兜底模型：选了内置却显示「已关闭」= 历史状态矛盾，自动纠正
+    if(local === 'builtin' && serverFallback === false){
+      lastEnginePush = now;
+      api('api/llm/enabled', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ enabled: true })
+      }).catch(function(){});
+    }
+  }
+  // 引擎选择同步到服务端（llm.json 的 engine）：服务端生成分流、兜底是否让路都读它
+  function postEngine(mode){
+    try{
+      api('api/engine', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ engine: mode })
+      }).catch(function(){});
+    }catch(e){}
   }
 
   // API 基址：桌面版（Tauri）页面跑在 tauri:// 协议上，必须显式指向本地服务端口；
@@ -1192,16 +1394,31 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     API_BASE = '';
     return Promise.resolve(API_BASE);
   }
+  // ---------- 使用统计埋点：fire-and-forget，失败静默（服务端内存计数，退出时一次性上报） ----------
+  function track(f){
+    try{
+      api('api/track', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ f: String(f) })
+      }).catch(function(){});
+    }catch(e){}
+  }
   function api(p, opt){
     p = String(p);
     if(p.charAt(0) !== '/') p = '/' + p;   // 兼容 'api/x' 与 '/api/x' 两种写法
     var o = Object.assign({cache:'no-store'}, opt||{});
-    if(o.body && /_api=(generate|chat)(\&|$)|\/api\/(generate|chat)(\?|$)/.test(p)){
+    if(o.body && /_api=(generate|evaluate|chat)(\&|$)|\/api\/(generate|evaluate|chat)(\?|$)/.test(p)){
       try{
         var lb = JSON.parse(o.body);
         var la = activeLlm();
         if(la) lb.llm = la;
         o.body = JSON.stringify(lb);
+        // 生成类入口统一在此打点：generate 按 mode 细分，evaluate/chat 按路径
+        var genName = { new:'新建主题生成', regen:'重新生成', switchstruct:'切换结构',
+          expand:'AI展开', evaluate:'四维评估', chat:'AI对话改图' };
+        if(/\/api\/evaluate(\?|$)/.test(p)) track('四维评估');
+        else if(/\/api\/chat(\?|$)/.test(p)) track('AI对话改图');
+        else if(/\/api\/generate(\?|$)/.test(p)) track(genName[(lb && lb.mode)] || 'AI生成');
       }catch(e){}
     }
     return apiBase().then(function(base){
@@ -3793,8 +4010,19 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     }
     var labelText = (mode === 'merge') ? '并入此处' : '仅可并入上一级';
     var labelColor = good ? 'rgba(5,150,105,.94)' : 'rgba(220,38,38,.94)';
-    lg.innerHTML = '<rect x="' + (lx - 38).toFixed(1) + '" y="' + (ly - 16).toFixed(1) + '" width="76" height="25" rx="12.5" fill="' + labelColor + '"/>'
-      + '<text x="' + lx.toFixed(1) + '" y="' + (ly + 2.5).toFixed(1) + '" text-anchor="middle" font-size="13" font-weight="600" fill="#FFFFFF">' + labelText + '</text>';
+    lg.innerHTML = '<rect x="0" y="' + (ly - 16).toFixed(1) + '" width="76" height="25" rx="12.5" fill="' + labelColor + '"/>'
+      + '<text id="mmHintText" x="' + lx.toFixed(1) + '" y="' + (ly + 2.5).toFixed(1) + '" text-anchor="middle" font-size="13" font-weight="600" fill="#FFFFFF">' + labelText + '</text>';
+    // 底框宽度按文字实际宽度算：写死 76px 时「仅可并入上一级」7 个汉字会溢出（标签比文字短一截）
+    var tEl = lg.querySelector('#mmHintText');
+    var rEl = lg.querySelector('rect');
+    var tw = 0;
+    try { tw = tEl ? tEl.getComputedTextLength() : 0; } catch(e){ tw = 0; }
+    if(!tw || !isFinite(tw) || tw <= 0) tw = labelText.length * 13;   // 兜底：汉字按 13px 估
+    var padX = 12;
+    if(rEl){
+      rEl.setAttribute('x', (lx - tw / 2 - padX).toFixed(1));
+      rEl.setAttribute('width', (tw + padX * 2).toFixed(1));
+    }
   }
   // 节点真实层级：按父子链计算（不受布局/缩放影响）
   function nodeDepth(id){
@@ -4982,6 +5210,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
           var nEl = $('gwNote'); if(nEl) nEl.textContent = '网关超时了，不过生成仍在后台进行，正在等待结果…';
           return;
         }
+        if(/正在进行中|生成任务正在/.test(m)){ gwAdoptRunning(m); return; }
         gwFail('重新生成失败：' + m);
       });
     }).catch(function(err){ toast('切换失败：' + ((err && err.message) || err), 3000); });
@@ -5534,6 +5763,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         openMmLayoutMenu(b);
         return;
       }
+      track('切换视图');
       setView(v);
     });
   });
@@ -5544,6 +5774,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       var bt = ev.target.closest ? ev.target.closest('button[data-layout]') : null;
       if(!bt) return;
       mmLayout = bt.getAttribute('data-layout');
+      track('切换排列方式');
       saveMmLayout();
       closeMmLayoutMenu();
       mmFitted = false;
@@ -5642,48 +5873,134 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       navigator.clipboard.writeText(text).then(function(){ toast(okMsg); }, fallback);
     } else fallback();
   }
+  // 值守面板贴在状态灯按钮正下方（开着窗口缩放时跟随重排）
+  function placeConnectBox(){
+    var box = $('connectBox'), btn = $('agentStatus');
+    if(!box || !btn) return;
+    var r = btn.getBoundingClientRect();
+    box.style.top = Math.round(r.bottom + 8) + 'px';
+    box.style.right = Math.max(12, Math.round(window.innerWidth - r.right)) + 'px';
+    if(!placeConnectBox._bound){
+      placeConnectBox._bound = true;
+      window.addEventListener('resize', function(){
+        var b = $('connectBox');
+        if(b && b.classList.contains('on')) placeConnectBox();
+      });
+    }
+  }
+  // 待办任务列表：标题 + 状态（等待中/处理中）+ 单条删除
+  function cbLoadTasks(){
+    var host = $('cbTaskList');
+    if(!host) return;
+    api('api/queue/tasks').then(function(r){
+      var list = (r && r.tasks) || [];
+      var cnt = $('cbTaskCount');
+      if(cnt) cnt.textContent = '（' + list.length + ' 条）';
+      if(!list.length){
+        host.innerHTML = '<div class="cb-empty">没有待办任务。点生成后任务会出现在这里，可随时删除。</div>';
+        return;
+      }
+      host.innerHTML = '';
+      list.forEach(function(t){
+        var row = document.createElement('div');
+        row.className = 'cb-task';
+        var ti = document.createElement('span');
+        ti.className = 't-title';
+        ti.textContent = t.title || t.type || t.id;
+        var st = document.createElement('span');
+        st.className = 't-st ' + (t.status === '处理中' ? 'run' : 'wait');
+        st.textContent = t.status || '等待中';
+        var del = document.createElement('button');
+        del.className = 't-del'; del.textContent = '删除';
+        del.addEventListener('click', function(){
+          del.disabled = true;
+          api('api/queue/remove', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ id: t.id })
+          }).then(function(){ toast('已删除该待办', 1800); cbLoadTasks(); pollAgentStatus(); })
+            .catch(function(e){ del.disabled = false; toast('删除失败：' + ((e && e.message) || e), 2400); });
+        });
+        row.appendChild(ti); row.appendChild(st); row.appendChild(del);
+        host.appendChild(row);
+      });
+    }).catch(function(){ host.textContent = '读取待办失败'; });
+  }
   function renderConnectBox(s){
     var box = $('connectBox');
     if(!box) return;
     var st = (s && s.status) || 'offline';
     var online = st === 'online' || st === 'busy';
-    var builtin = !!(s && s.fallback);
     var stalled = !!(s && s.stalled);
+    var eng = engineKind(s && s.fallback);   // 面板形态跟随用户手动选择（本地为准）
+    var selfEngine = eng !== 'external';        // 内置 / 自定义：一套；外部 AI：另一套
+    var engLabel = (eng === 'custom') ? engineName() : '内置模型';
     var cmd = (s && s.connectCommand) || '';
     if(!cmd){
       cmd = '看板没有返回连接命令。请先确认 StellateMind 还在运行'
         + '（窗口或托盘图标还在），再点一次状态灯重试；仍然失败就重启 StellateMind.exe。';
     }
-    box.innerHTML = '<div class="cb-title">'
-      + (stalled ? '看板有值守，但它没在取任务'
+    var modelRow = '<div class="cb-modelrow"><span class="cb-mlabel" '
+      + 'title="选择当前由谁处理生成：内置模型 / 外部 AI / 模型接入面板里的自定义供应商">生成模型</span>'
+      + '<select id="cbModel" class="cb-model"></select></div>';
+
+    var html;
+    if(selfEngine){
+      // 内置 / 自定义：只讲本机模型，不出现任何外部 AI 的命令、催办与值守按钮
+      html = '<div class="cb-title">'
+        + (eng === 'custom' ? '「' + esc(engLabel) + '」正在接管' : '内置模型正在接管')
+        + '</div>' + modelRow
+        + '<div class="cb-sub">'
+        + (eng === 'custom'
+            ? '生成请求直接调用「' + esc(engLabel) + '」，在本机完成，不需要外部 AI。'
+            : '生成请求由内置模型在本机完成，不需要外部 AI。')
+        + '要换其他模型，用上面的下拉切换。</div>'
+        + (eng === 'builtin' && s.fallback === false
+            ? '<div class="cb-empty" style="color:#fca5a5">内置模型（兜底）当前是关闭状态，点下面的按钮开启。</div>'
+            : '')
+        + '<div class="cb-tasks"><div class="cb-tasks-head">待办任务 <span id="cbTaskCount"></span></div>'
+        + '<div id="cbTaskList">加载中…</div></div>'
+        + '<div class="cb-actions">'
+        + (eng === 'builtin' && s.fallback === false
+            ? '<button class="primary" id="cbEnableBuiltin">开启内置模型</button>' : '')
+        + '<button id="cbTaskClear">全部清空</button>'
+        + '<button id="cbClose">关闭</button></div>';
+    } else {
+      // 外部 AI：值守状态 + 连接命令 + 催办 / 值守指令
+      html = '<div class="cb-title">'
+        + (stalled ? '看板有值守，但它没在取任务'
           : online ? '看板已有值守（' + (st === 'busy' ? (s.heartbeatSource === 'fallback-llm' ? '内置模型生成中' : 'AI 生成中') : 'AI 在线') + '）'
-          : builtin ? '内置模型正在接管' : '看板现在没有值守')
-      + '</div>'
-      + '<div class="cb-sub">'
-      + (stalled
-          ? '它人还连着（心跳是新的），但队列里压了 ' + s.queueLength + ' 条没人取。'
-            + '把「催办指令」发给它，让它恢复轮询；想换一个会话接手就复制下面的连接命令。'
-          : online
-            ? '想让另一个会话接力，把下面这段发给它即可。'
-            : builtin
-              ? '展开请求当前由内置模型处理。想换成外部 AI 接力，把下面这段发给它，它跑起值守后这个灯会变成「AI 在线」。'
-              : '复制下面这段发给任意 AI 会话（WorkBuddy / DSH / 豆包…），它跑起值守后这个灯会变成「AI 在线」。')
-      + (stalled ? ''
-          : '如果那个宿主支持子智能体 / 后台任务，用「复制值守子智能体指令」让它派一个专门守队列——'
-            + '多数对话式 AI 一轮就结束，守不住，子智能体才守得住。')
-      + '</div>'
-      + '<pre id="cbText"></pre>'
-      + '<div class="cb-actions">'
-      + (stalled ? '<button id="cbNudge">复制催办指令</button>' : '')
-      + '<button id="cbWatch" title="让宿主派一个子智能体专门守着队列，主对话不用挂在这里">复制值守子智能体指令</button>'
-      + '<button id="cbClose">关闭</button>'
-      + '<button class="primary" id="cbCopy">复制连接命令</button></div>';
-    $('cbText').textContent = cmd;
+          : '等待外部 AI 接入')
+        + '</div>' + modelRow
+        + '<div class="cb-sub">'
+        + (stalled
+            ? '它人还连着（心跳是新的），但队列里压了 ' + s.queueLength + ' 条没人取。'
+              + '把「催办指令」发给它，让它恢复轮询；想换一个会话接手就复制下面的连接命令。'
+            : online
+              ? '想让另一个会话接力，把下面这段发给它即可。'
+              : '当前选择「外部 AI」：内置模型不接管。复制下面这段发给任意 AI 会话（WorkBuddy / DSH / 豆包…），它跑起值守后这个灯会变成「AI 在线」。')
+        + (stalled ? ''
+            : '如果那个宿主支持子智能体 / 后台任务，用「复制值守子智能体指令」让它派一个专门守队列——'
+              + '多数对话式 AI 一轮就结束，守不住，子智能体才守得住。')
+        + '</div>'
+        + '<pre id="cbText"></pre>'
+        + '<div class="cb-actions">'
+        + (stalled ? '<button id="cbNudge">复制催办指令</button>' : '')
+        + '<button id="cbWatch" title="让宿主派一个子智能体专门守着队列，主对话不用挂在这里">复制值守子智能体指令</button>'
+        + '<button id="cbClose">关闭</button>'
+        + '<button class="primary" id="cbCopy">复制连接命令</button></div>';
+    }
+    box.innerHTML = html;
+    if($('cbText')) $('cbText').textContent = cmd;
     box.classList.add('on');
+    placeConnectBox();
     $('cbClose').addEventListener('click', closeConnectBox);
-    $('cbCopy').addEventListener('click', function(){ copyText(cmd, '已复制，粘贴给 AI 即可'); });
-    if($('cbWatch')){
+    if(!selfEngine){
+      $('cbCopy').addEventListener('click', function(){
+        track('复制连接命令');
+        copyText(cmd, '已复制，粘贴给 AI 即可');
+      });
       $('cbWatch').addEventListener('click', function(){
+        track('复制值守指令');
         // 多数 AI 宿主是回合制的，自己守不住；这段任务书是给它的子智能体/后台任务用的
         $('cbWatch').textContent = '取指令中…';
         api('/api/watch-prompt').then(function(r){
@@ -5695,10 +6012,80 @@ body.light .genwait{background:rgba(243,245,250,.92)}
           toast('取值守指令失败', 2400);
         });
       });
+      if(stalled && $('cbNudge')){
+        $('cbNudge').addEventListener('click', function(){
+          copyText(buildNudgeCommand(s, cmd), '已复制，发给那个 AI 让它继续值守');
+        });
+      }
     }
-    if(stalled && $('cbNudge')){
-      $('cbNudge').addEventListener('click', function(){
-        copyText(buildNudgeCommand(s, cmd), '已复制，发给那个 AI 让它继续值守');
+    if(selfEngine){
+      if($('cbEnableBuiltin')){
+        $('cbEnableBuiltin').addEventListener('click', function(){
+          api('api/llm/enabled', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ enabled: true })
+          }).then(function(){
+            toast('内置模型已开启', 1800);
+            pollAgentStatus();
+            openConnectBox();
+          }).catch(function(e){ toast('开启失败：' + ((e && e.message) || e), 2400); });
+        });
+      }
+      cbLoadTasks();
+      $('cbTaskClear').addEventListener('click', function(){
+        askConfirm('清空待办', '所有等待中的生成任务都会被删除，且不会执行。', '清空', function(){
+          api('api/queue/clear', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' })
+            .then(function(){ toast('待办已清空', 1800); cbLoadTasks(); pollAgentStatus(); })
+            .catch(function(){ toast('清空失败，请重试', 2000); });
+        });
+      });
+    }
+    // ---------- 生成模型下拉：内置模型 / 外部 AI / 自定义供应商（与「模型接入」面板同一数据源） ----------
+    var sel = $('cbModel');
+    if(sel){
+      var lst = getLlmStore();
+      var cur = 'builtin';
+      var engNow = engineKind(s && s.fallback);
+      if(engNow === 'custom' && lst.active && lst.active !== 'builtin'){
+        cur = lst.active;
+      } else if(engNow === 'external'){
+        cur = 'external';
+      }
+      var optHtml = '<option value="builtin">内置模型（无外部 AI 时自动接管）</option>'
+        + '<option value="external">外部 AI（值守队列，不启用内置）</option>';
+      (lst.providers || []).forEach(function(p){
+        if(!(p.baseUrl && p.apiKey && p.model)) return;   // 配置不完整的供应商不进下拉
+        optHtml += '<option value="' + esc(p.id) + '">'
+          + esc((p.name || '自定义') + ' · ' + p.model) + '</option>';
+      });
+      sel.innerHTML = optHtml;
+      sel.value = cur;
+      sel.addEventListener('change', function(){
+        var v = sel.value;
+        var st2 = getLlmStore();
+        function afterSwitch(msg){
+          toast(msg, 2600);
+          pollAgentStatus();
+          openConnectBox();   // 面板立即按新引擎重绘形态
+        }
+        function setEnabled(on, msg){
+          api('api/llm/enabled', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ enabled: on })
+          }).then(function(){ afterSwitch(msg); })
+            .catch(function(e){ toast('切换失败：' + ((e && e.message) || e), 2800); pollAgentStatus(); });
+        }
+        if(v === 'builtin'){
+          st2.active = 'builtin'; st2.engine = 'builtin'; setLlmStore(st2); postEngine('builtin');
+          setEnabled(true, '已切换：内置模型处理生成请求');
+        } else if(v === 'external'){
+          st2.active = 'builtin'; st2.engine = 'external'; setLlmStore(st2); postEngine('external');
+          setEnabled(false, '已切换：等待外部 AI 取队列，内置模型不再接管');
+        } else {
+          st2.active = v; st2.engine = 'custom'; setLlmStore(st2); postEngine('custom');
+          var p = (st2.providers || []).filter(function(x){ return x.id === v; })[0];
+          afterSwitch('已切换到「' + ((p && p.name) || '自定义') + '」，生成请求直接调用该模型');
+        }
       });
     }
   }
@@ -5736,8 +6123,8 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       + '只有你在拉它才会被处理。处理完一条也不算结束，继续等下一条。\n';
   }
   function openConnectBox(){
-    if(lastAgent) renderConnectBox(lastAgent);
-    else api('/api/agent-status').then(renderConnectBox).catch(function(){ renderConnectBox({}); });
+    // 永远取实时状态再渲染：缓存的 lastAgent 可能与状态灯显示的这一拍不一致
+    api('/api/agent-status').then(renderConnectBox).catch(function(){ renderConnectBox({}); });
   }
 
   // 状态灯五态（按优先级）：
@@ -5756,38 +6143,66 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       el.classList.remove('s-online', 's-busy', 's-offline', 's-fallback', 's-stall');
       var txt = el.querySelector('.atxt');
       var byBuiltin = s.heartbeatSource === 'fallback-llm';
-      var hint = '（点击复制「AI 连接命令」）';
+      var hint = '（点击打开值守面板）';
       var backlog = s.queueLength ? ' · 待办 ' + s.queueLength : '';
       var noPoll = (s.pollCount === 0)
         ? '接上后一次都没来拉过队列'
         : '已经 ' + Math.max(1, Math.round((s.pollAgeMs || 0) / 1000)) + ' 秒没来拉队列';
-      if(s.status === 'busy'){
-        el.classList.add('s-busy');
-        txt.textContent = (byBuiltin ? '内置模型 · 生成中' : 'AI 生成中') + backlog;
-        el.title = (byBuiltin ? '内置模型正在生成，外部 AI 接入后会优先让路' : '外部 AI 正在生成') + hint;
-      } else if(s.stalled){
-        // 心跳还新鲜（status 本来是 online），但队列压着活没人取
-        el.classList.add('s-stall');
-        txt.textContent = 'AI 没在取任务' + backlog;
-        el.title = '外部 AI 连上了，但' + noPoll + '。点这里复制「催办指令」发给它。';
-        if(Date.now() - stallToastAt > 60000){
-          stallToastAt = Date.now();
-          toast('外部 AI 没在取任务（' + noPoll + '），待办 ' + s.queueLength
-            + ' 条已经等了 ' + Math.max(1, Math.round((s.queueWaitMs || 0) / 1000))
-            + ' 秒。点右上角状态灯 → 复制催办指令。', 6000);
+      // 显示跟随「生成模型」下拉：内置/自定义一套（就绪 · 生成中），外部 AI 一套（在线 · 没取任务 · 未接入）
+      var eng = engineKind(s && s.fallback);
+      ensureEngineSync(s && s.engine, s && s.fallback);
+      // 待办 chip：内置/自定义引擎且队列非空时显示（点开可看状态、删任务）
+      var qn = s.queueLength || 0;
+      var chip = $('queueChip'), chipN = $('queueChipN');
+      if(chipN) chipN.textContent = qn;
+      if(chip) chip.classList.toggle('show', qn > 0 && eng !== 'external');
+      if(eng === 'external'){
+        if(s.status === 'busy'){
+          el.classList.add('s-busy');
+          txt.textContent = 'AI 生成中' + backlog;
+          el.title = '外部 AI 正在生成' + hint;
+        } else if(s.stalled){
+          el.classList.add('s-stall');
+          txt.textContent = 'AI 没在取任务' + backlog;
+          el.title = '外部 AI 连上了，但' + noPoll + '。点这里打开值守面板，复制「催办指令」发给它。';
+          if(Date.now() - stallToastAt > 60000){
+            stallToastAt = Date.now();
+            toast('外部 AI 没在取任务（' + noPoll + '），待办 ' + s.queueLength
+              + ' 条已经等了 ' + Math.max(1, Math.round((s.queueWaitMs || 0) / 1000))
+              + ' 秒。点右上角状态灯 → 复制催办指令。', 6000);
+          }
+        } else if(s.status === 'online'){
+          el.classList.add('s-online');
+          txt.textContent = 'AI 在线' + backlog;
+          el.title = '外部 AI 值守中' + hint;
+        } else {
+          el.classList.add('s-offline');
+          txt.textContent = '等待外部 AI 接入 · 点击连接' + backlog;
+          el.title = '当前选择「外部 AI」：内置模型不接管，接入外部 AI 后开始取队列' + hint;
         }
-      } else if(s.status === 'online'){
-        el.classList.add('s-online');
-        txt.textContent = 'AI 在线' + backlog;
-        el.title = '外部 AI 值守中' + hint;
-      } else if(s.fallback){
-        el.classList.add('s-fallback');
-        txt.textContent = '内置模型 · 就绪' + backlog;
-        el.title = '外部 AI 未接入，看板由内置模型接管' + hint;
       } else {
-        el.classList.add('s-offline');
-        txt.textContent = '模型不可用 · 点击连接' + backlog;
-        el.title = '外部 AI 未接入，内置模型也已关闭或缺少配置' + hint;
+        // 内置 / 自定义引擎：不看外部心跳，只报自己这边能不能干
+        var nm = (eng === 'custom') ? engineName() : '内置模型';
+        if(s.status === 'busy' && (byBuiltin || eng === 'custom')){
+          el.classList.add('s-busy');
+          txt.textContent = nm + ' · 生成中' + backlog;
+          el.title = nm + '正在生成' + hint;
+        } else if(s.status === 'busy'){
+          el.classList.add('s-busy');
+          txt.textContent = 'AI 生成中' + backlog;
+          el.title = '外部 AI 正在生成' + hint;
+        } else if(eng === 'builtin' && !s.fallback){
+          // 用户选了内置模型，但兜底开关被托盘菜单关掉了——如实说不可用
+          el.classList.add('s-offline');
+          txt.textContent = '内置模型已关闭 · 点击开启' + backlog;
+          el.title = '内置兜底模型已关闭（托盘菜单「兜底模型」可重新开启）' + hint;
+        } else {
+          el.classList.add('s-fallback');
+          txt.textContent = nm + ' · 就绪' + backlog;
+          el.title = (eng === 'custom')
+            ? '生成请求直接调用「' + nm + '」；外部 AI 若接入会优先处理队列' + hint
+            : '外部 AI 未接入时由内置模型接管生成' + hint;
+        }
       }
     }).catch(function(){
       // 连续取不到状态 = 后端都够不着，同样算「所有模型都不可用」
@@ -5840,6 +6255,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     if(!name) return;
     closeTopicMenu();
     chatReset();   // 切换主题后对话上下文清空
+    track('切换主题');
     api('/api/topic', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -6104,8 +6520,8 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     var now = performance.now();
     var dt = Math.min(0.06, (now - (gw.lastTick || now)) / 1000);
     gw.lastTick = now;
-    gwUpdate(dt, now);
-    gwDraw();
+    // 单帧绘制异常绝不能打断 raf 链——否则动效会突然定格/消失，只能靠关闭重开恢复
+    try{ gwUpdate(dt, now); gwDraw(); }catch(e){}
     gw.raf = requestAnimationFrame(gwLoop);
   }
   function gwOpen(fromResume, depth){
@@ -6184,6 +6600,34 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         if(++n < 20) setTimeout(tick, 300); else finish();
       }).catch(function(){ if(++n < 20) setTimeout(tick, 300); else finish(); });
     })();
+  }
+  // 生成锁被上一轮占着（429）：不关动效，改成盯进度等它结束。
+  // 这是「动效一闪就没」的直接元凶：旧版一收到 429 就 gwFail，动画被立刻掐断。
+  function gwAdoptRunning(msg){
+    gw.done = false;
+    gw.seen = false;
+    var note = $('gwNote');
+    if(note){ note.style.display = ''; note.textContent = '上一次生成还在进行，等它结束后继续…'; }
+    var pc = $('gwPct'); if(pc) pc.style.display = '';
+    var errBox = $('gwErr'); if(errBox) errBox.style.display = 'none';
+    clearInterval(gw.timer);
+    var n = 0;
+    gw.timer = setInterval(function(){
+      api('api/progress').then(function(d){
+        if(!gw.on || gw.done) return;
+        if(d && d.active){
+          n = 0; gw.seen = true;
+          if(d.pct != null) gwSetPct(d.pct);
+          if(d.note && $('gwNote')) $('gwNote').textContent = d.note;
+        } else if(gw.seen){
+          clearInterval(gw.timer);
+          gwWaitBoard(function(){ gwSucceed(function(){ pull(); toast('灵感树已生成', 2600); }); });
+        } else if(++n >= 200){      // 约 90 秒毫无进度：锁确实悬空
+          clearInterval(gw.timer);
+          gwFail('生成锁被上一次未完成的请求占用，且没有任何进度更新。重启应用即可释放；' + msg);
+        }
+      }).catch(function(){});
+    }, 450);
   }
   function gwFail(msg){
     if(!gw.on) return;
@@ -6344,6 +6788,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         state.mtime = 0; state.focusedId = null; divergeReady = false;
         return;
       }
+      if(/正在进行中|生成任务正在/.test(m)){ gwAdoptRunning(m); return; }
       gwFail('生成失败：' + m);
       $('suStatus').textContent = '生成失败：' + m;
     }).then(function(){
@@ -6498,6 +6943,9 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     $('cmText').textContent = text;
     $('cmOk').textContent = okLabel || '删除';
     cmOnOk = onOk;
+    // askNotice 会隐藏取消按钮，确认框必须恢复，否则提示框之后的所有确认框都没有「取消」
+    var cancelBtn = $('cmCancel');
+    if(cancelBtn) cancelBtn.style.display = '';
     $('cmodal').classList.add('on');
   }
   function cmClose(){ $('cmodal').classList.remove('on'); cmOnOk = null; }
@@ -6508,10 +6956,78 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     $('cmCancel').addEventListener('click', cmClose);
     $('cmodal').addEventListener('click', function(e){ if (e.target === $('cmodal')) cmClose(); });
   }
+  // 单按钮提示框（检查更新这类「说一声」的结果用它，比 toast 明确）
+  function askNotice(title, text, okLabel){
+    if (!$('cmodal')) { window.alert(text); return; }
+    $('cmTitle').textContent = title;
+    $('cmText').innerHTML = esc(String(text)).replace(/\n/g, '<br>');
+    $('cmOk').textContent = okLabel || '知道了';
+    var cancel = $('cmCancel');
+    if(cancel) cancel.style.display = 'none';
+    cmOnOk = null;
+    $('cmodal').classList.add('on');
+  }
+
+  // ---------- 自动更新：启动检查结果轮询 + 提示一次 + 下载安装 ----------
+  var updateDismissed = '';      // 「稍后再说」的版本号：本轮会话内不再弹（重启后自然恢复）
+  var updatePhaseNotified = '';  // 避免下载/安装/失败阶段重复 toast
+
+  function updateAsk(version){
+    askConfirm(
+      '发现新版本',
+      '发现新版本 v' + version + '（当前 v' + (window.__smVersion || '?') + '），' +
+        '是否立即下载并安装？\n安装完成后应用会自动重启。',
+      '立即更新',
+      updateApply
+    );
+    // 「稍后再说」：记住版本号，本轮会话内不再弹（重启后自然恢复）
+    var cancelBtn = $('cmCancel');
+    if(cancelBtn){
+      cancelBtn.addEventListener('click', function(){ updateDismissed = version; }, { once:true });
+    }
+  }
+
+  function updateApply(){
+    api('api/update/status').then(function(s){
+      if(!s.url){ toast('没有可用的更新地址，请重新检查更新', 2600); return; }
+      updatePhaseNotified = 'downloading';
+      toast('开始下载更新…', 3000);
+      return api('api/update/apply', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: s.url })
+      });
+    }).catch(function(e){
+      updatePhaseNotified = '';
+      toast('更新请求失败：' + ((e && e.message) || e), 3200);
+    });
+  }
+
+  function pollUpdateStatus(){
+    api('api/update/status').then(function(s){
+      window.__smVersion = s.currentVersion || window.__smVersion;
+      if(s.available && s.version && s.phase === 'idle' && s.version !== updateDismissed){
+        updateAsk(s.version);
+        return;
+      }
+      if(s.phase === 'downloading' && updatePhaseNotified !== 'downloading'){
+        updatePhaseNotified = 'downloading';
+        toast('更新包下载中…', 4000);
+      } else if(s.phase === 'restarting' && updatePhaseNotified !== 'restarting'){
+        updatePhaseNotified = 'restarting';
+        toast('下载完成，正在安装，应用将自动重启…', 6000);
+      } else if(s.phase === 'error' && updatePhaseNotified !== 'error'){
+        updatePhaseNotified = 'error';
+        toast('更新失败：' + (s.message || '未知原因'), 4200);
+      } else if(s.phase === 'idle'){
+        updatePhaseNotified = '';
+      }
+    }).catch(function(){});
+  }
 
   // ---------- 删除主题（主题下拉里的 ✕） ----------
   function askDeleteTopic(name){
     if (!name) return;
+    track('删除主题');
     askConfirm('删除主题', '确认删除主题「' + name + '」？该主题的全部节点将被删除，此操作不可恢复。', '删除', function(){
       api('api/topic/delete', {
         method:'POST', headers:{'Content-Type':'application/json'},
@@ -6627,6 +7143,8 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function exportTree(fmt){
     var g = state.graph;
     if(!g || !g.nodes || !g.nodes.length){ toast('当前没有可导出的内容', 1800); return; }
+    var expNames = { png:'导出PNG', md:'导出MD', outline:'导出大纲', json:'导出JSON', csv:'导出CSV', opml:'导出OPML' };
+    track(expNames[fmt] || ('导出' + fmt));
     var topic = g.topic || '未命名主题';
     var byP = {};
     g.nodes.forEach(function(n){
@@ -6770,7 +7288,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       b0.innerHTML += '<span class="li-badge">使用中</span>';
     } else {
       var u0 = document.createElement('button'); u0.className = 'cm-btn'; u0.textContent = '设为当前';
-      u0.addEventListener('click', function(){ st.active = 'builtin'; setLlmStore(st); llmRenderList(); toast('已切回内置引擎', 1600); });
+      u0.addEventListener('click', function(){ st.active = 'builtin'; st.engine = 'builtin'; setLlmStore(st); postEngine('builtin'); llmRenderList(); toast('已切回内置引擎', 1600); pollAgentStatus(); });
       b0.appendChild(u0);
     }
     host.appendChild(b0);
@@ -6785,7 +7303,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         row.innerHTML += '<span class="li-badge">使用中</span>';
       } else {
         var ub = document.createElement('button'); ub.className = 'cm-btn'; ub.textContent = '设为当前';
-        ub.addEventListener('click', function(){ st.active = p.id; setLlmStore(st); llmRenderList(); toast('已切换到「' + (p.name || '自定义') + '」', 1800); });
+        ub.addEventListener('click', function(){ st.active = p.id; st.engine = 'custom'; setLlmStore(st); postEngine('custom'); llmRenderList(); toast('已切换到「' + (p.name || '自定义') + '」', 1800); pollAgentStatus(); });
         row.appendChild(ub);
       }
       var eb = document.createElement('button'); eb.className = 'cm-btn'; eb.textContent = '编辑';
@@ -6795,7 +7313,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       db.addEventListener('click', function(){
         askConfirm('删除供应商', '删除「' + (p.name || '(未命名)') + '」的接入配置？（Key 随浏览器数据一并清除）', '删除', function(){
           st.providers = st.providers.filter(function(x){ return x.id !== p.id; });
-          if(st.active === p.id) st.active = 'builtin';
+          if(st.active === p.id){ st.active = 'builtin'; st.engine = 'builtin'; postEngine('builtin'); }
           setLlmStore(st);
           llmRenderList();
           toast('已删除', 1500);
@@ -6855,6 +7373,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     if(llmBind._done) return;
     llmBind._done = true;
     $('openLlm').addEventListener('click', function(){
+      track('打开模型接入');
       $('setWrap').classList.remove('on');
       $('llmWrap').classList.add('on');
       llmRenderList();
@@ -6897,7 +7416,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       var rec = { id: id, name: name, baseUrl: baseUrl, apiKey: apiKey, model: model };
       var idx = st.providers.map(function(x){ return x.id; }).indexOf(id);
       if(idx >= 0) st.providers[idx] = rec; else st.providers.push(rec);
-      st.active = id;
+      st.active = id; st.engine = 'custom'; postEngine('custom');
       setLlmStore(st);
       toast('已保存并启用「' + name + '」', 2200);
       llmBackToList();
@@ -6947,6 +7466,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         var rb = document.createElement('button');
         rb.className = 'cm-btn'; rb.textContent = '恢复';
         rb.addEventListener('click', function(){
+          track('恢复回收站项');
           api('api/trash/restore', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body: JSON.stringify({ id: it.id })
@@ -6977,13 +7497,16 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function settingsBind(){
     if(settingsBind._done) return;
     settingsBind._done = true;
+    $('queueChip').addEventListener('click', function(e){ e.stopPropagation(); openConnectBox(); });
     $('settingsBtn').addEventListener('click', function(e){
       e.stopPropagation();
+      track('打开设置');
       $('setWrap').classList.add('on');
     });
     $('setClose').addEventListener('click', function(){ $('setWrap').classList.remove('on'); });
     // ---------- MCP 设置 ----------
     $('openMcp').addEventListener('click', function(){
+      track('打开MCP接入');
       $('setWrap').classList.remove('on');
       $('mcpWrap').classList.add('on');
       var res = $('mcpTestResult');
@@ -7010,6 +7533,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     $('mcpTest').addEventListener('click', function(){
       var btn = this, res = $('mcpTestResult');
       if(btn.disabled) return;
+      track('测试MCP连接');
       btn.disabled = true; btn.textContent = '连接中…';
       res.textContent = '正在握手 initialize（首次可能要多等几秒）…';
       api('api/mcp/test', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' })
@@ -7027,11 +7551,13 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       toast(this.checked ? '将记住筛选状态' : '筛选状态不再记忆', 1600);
     });
     $('openTrash').addEventListener('click', function(){
+      track('打开回收站');
       $('setWrap').classList.remove('on');
       openTrash();
     });
     $('trashClose').addEventListener('click', function(){ $('trashWrap').classList.remove('on'); });
     $('trashPurge').addEventListener('click', function(){
+      track('清空回收站');
       askConfirm('清空回收站', '回收站内所有项目将被彻底删除，不可恢复。', '清空', function(){
         api('api/trash/purge', {
           method:'POST', headers:{'Content-Type':'application/json'},
@@ -7041,9 +7567,68 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       });
     });
     $('themeBtn').addEventListener('click', function(){
+      track('切换亮色模式');
       localStorage.setItem('tnfb-theme', localStorage.getItem('tnfb-theme') === 'light' ? 'dark' : 'light');
       themeApply();
     });
+    // ---------- 关于 ----------
+    $('openAbout').addEventListener('click', function(){
+      $('setWrap').classList.remove('on');
+      $('aboutWrap').classList.add('on');
+      // 版本号以本地服务返回为准（与更新检查同一来源），拿不到就保持静态兜底
+      api('api/health').then(function(h){
+        if(h && h.version){
+          $('aboutVer').textContent = 'v' + h.version;
+          var sv = $('setVer'); if(sv) sv.textContent = 'v' + h.version;
+        }
+      }).catch(function(){});
+    });
+    $('aboutClose').addEventListener('click', function(){ $('aboutWrap').classList.remove('on'); });
+    // ---------- 检查更新：GET 异步检查，结果用单按钮提示框明确告知 ----------
+    $('setCheckUpdate').addEventListener('click', function(){
+      var btn = this;
+      if(btn.disabled) return;
+      track('检查更新');
+      var hint = $('setUpdateHint');
+      btn.disabled = true; btn.textContent = '检查中…';
+      if(hint){ hint.textContent = '正在连接更新服务器（最多 8 秒）…'; hint.classList.add('on'); }
+      var notified = false;
+      function finish(){
+        if(notified) return;
+        notified = true;
+        btn.disabled = false; btn.textContent = '检查更新';
+        if(hint){ hint.classList.remove('on'); hint.textContent = ''; }
+      }
+      function poll(){
+        api('api/update/status').then(function(s){
+          if(s && (s.checking || s.phase === 'checking')){ setTimeout(poll, 800); return; }
+          finish();
+          if(s && s.available && s.version){
+            updateAsk(s.version);
+          } else if(s && s.lastResult && s.lastResult.status === 'latest'){
+            askNotice('检查更新', '当前已是最新版本。\n\n本机版本：v' + s.currentVersion +
+              '\n服务器最高：v' + s.lastResult.version);
+          } else if(s && s.lastResult && s.lastResult.status === 'no_installer'){
+            askNotice('检查更新', '更新目录里没有找到安装包。\n\n请先把 StellateMind-vX.Y.Z.exe 上传到：\n' +
+              (s.lastResult.pageUrl || '更新目录'));
+          } else {
+            askNotice('检查更新失败', '无法完成检查。\n\n' +
+              ((s && s.lastResult && s.lastResult.reason) || '连接更新服务器失败，请检查网络后重试。'));
+          }
+        }).catch(function(){
+          finish();
+          askNotice('检查更新失败', '无法连接本地服务，更新检查不可用。\n\n请确认使用的是桌面版，且应用正在运行。');
+        });
+      }
+      api('api/update/check')
+        .then(poll)
+        .catch(function(e){
+          finish();
+          askNotice('检查更新失败', '无法启动检查：' + ((e && e.message) || e));
+        });
+    });
+    // 关于页：QQ 点击复制
+    $('aboutQQ').addEventListener('click', function(){ copyText('3140992714', 'QQ 号已复制'); });
   }
 
   // ---------- 左侧筛选栏（标签/光球/收藏/连线长度） ----------
@@ -7156,6 +7741,26 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   setInterval(pull, 2000);
   pollAgentStatus();
   setInterval(pollAgentStatus, 2000);
+  // 引擎对齐：本地有明确选择→推给服务端；本地没有→采用服务端记录
+  (function syncEngine(){
+    try{
+      var st = getLlmStore();
+      if(st.engine === 'builtin' || st.engine === 'external' || st.engine === 'custom'){
+        postEngine(st.engine);
+      } else {
+        api('api/engine').then(function(r){
+          if(r && r.engine){
+            var s2 = getLlmStore();
+            s2.engine = r.engine;
+            setLlmStore(s2);
+            pollAgentStatus();
+          }
+        }).catch(function(){});
+      }
+    }catch(e){}
+  })();
+  pollUpdateStatus();
+  setInterval(pollUpdateStatus, 3000);
 })();
 </script>
 </body>

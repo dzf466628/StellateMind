@@ -5,7 +5,7 @@
 // 与 tnfb 的差异：数据层走 store.rs（桌面版多主题 + 原子写），模型层走 llm.rs（带纠错重试）。
 use crate::llm::{call_llm_json, LlmConfig};
 use crate::store::{
-    clean_text, external_present, find_node, now_iso, write_heartbeat, write_json_atomic, AppState,
+    clean_text, find_node, now_iso, write_heartbeat, write_json_atomic, AppState,
     GENERATING, MAX_DETAIL_CHARS, MAX_LABEL_CHARS,
 };
 use serde_json::{json, Map, Value};
@@ -177,9 +177,10 @@ fn flatten_tree(tree: &Value) -> Vec<Value> {
 
 /// 请求级 LLM 覆盖（对齐 tnfb 的 sanitizeLlm）：来自前端的自定义供应商配置，
 /// 仅本次请求有效，绝不落盘。无效/缺失时返回 None 走内置兜底配置。
+/// 基础配置只在「没有合法覆盖」时才是必需的——兜底开关（llm.json enabled）
+/// 不该绑架自定义模型：用户关掉内置兜底、只用自定义模型是合法状态。
 fn resolve_llm(state: &AppState, body: &Value) -> Result<LlmConfig, (u16, String)> {
-    let base_cfg = crate::llm::load_config(&state.data_dir)
-        .ok_or((400, "未配置生成模型（llm.json 已禁用或缺少 apiKey）".to_string()))?;
+    let base_cfg = crate::llm::load_config(&state.data_dir);
     if let Some(llm) = body.get("llm").and_then(|l| l.as_object()) {
         let base_url = llm
             .get("baseUrl")
@@ -208,7 +209,7 @@ fn resolve_llm(state: &AppState, body: &Value) -> Result<LlmConfig, (u16, String
             });
         }
     }
-    Ok(base_cfg)
+    base_cfg.ok_or((400, "未配置生成模型（llm.json 已禁用或缺少 apiKey）".to_string()))
 }
 
 /// 外部 AI 值守期间，内置模型一律不参与（HTTP 与 MCP 两条入口共用）
@@ -223,27 +224,70 @@ const GUARDED_MSG: &str =
 /// source="mcp" 的心跳，会让 external_present() 恒为 true——若不豁免，
 /// 这批工具会永远返回 409，等于注册了却不可用。
 /// 因此 MCP 传 true，HTTP 通道传 false（保持原语义）。
+/// 生成互斥锁的 RAII 守卫：**无论正常返回还是线程 panic，Drop 都会释放**。
+/// 原实现是 generate() 末尾手写 store(false)，一旦生成线程 panic（锁锁毒、
+/// 数组越界、第三方库断言失败…），GENERATING 会永久为 true，之后所有生成
+/// 请求立刻 429，前端表现为「点生成，动效一闪就没了」。
+struct GenGuard;
+
+impl Drop for GenGuard {
+    fn drop(&mut self) {
+        GENERATING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 最近一次生成活动时间（毫秒时间戳）：入口、进度更新都会刷新。
+/// 看门狗据此判断「持锁但长时间无进度」= 请求已悬挂或线程已死。
+static LAST_GEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 超过这个时长没有任何生成活动，认定锁已悬挂并强制释放
+const STALE_GEN_MS: u64 = 8 * 60 * 1000;
+
+fn touch_gen() {
+    LAST_GEN_MS.store(now_ms(), Ordering::SeqCst);
+}
+
+fn acquire_gen(busy_msg: &str) -> Result<GenGuard, (u16, String)> {
+    if GENERATING.swap(true, Ordering::SeqCst) {
+        return Err((429, busy_msg.to_string()));
+    }
+    touch_gen();
+    Ok(GenGuard)
+}
+
+/// 看门狗：常驻线程每 10 秒调一次。持锁但 8 分钟没有任何进度 → 强制释放，
+/// 让下一次生成能正常开始（并把「已释放」写进进度，前端能看到原因）。
+pub fn generation_watchdog() {
+    if !GENERATING.load(Ordering::SeqCst) {
+        return;
+    }
+    let last = LAST_GEN_MS.load(Ordering::SeqCst);
+    if last == 0 || now_ms().saturating_sub(last) < STALE_GEN_MS {
+        return;
+    }
+    GENERATING.store(false, Ordering::SeqCst);
+    prog_end(Some("上一次生成长时间无响应，已自动释放生成锁，可直接重试"));
+    println!("GEN    看门狗释放悬挂的生成锁（超过 {} 秒无进度）", STALE_GEN_MS / 1000);
+}
+
 pub fn generate(
     state: &AppState,
     body: &Value,
     allow_external: bool,
 ) -> Result<Value, (u16, String)> {
-    if !allow_external && external_present(state) {
+    if !allow_external && crate::llm::external_takes_over(state) {
         return Err((409, GUARDED_MSG.into()));
     }
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("");
-    // 互斥：一次只跑一个同步生成任务
-    if GENERATING.swap(true, Ordering::SeqCst) {
-        return Err((429, "有生成任务正在进行中，请稍候".into()));
-    }
-    write_heartbeat(state, true, "fallback-llm");
+    // 互斥：一次只跑一个同步生成任务（Drop 保证任何路径都释放）
+    let _guard = acquire_gen("有生成任务正在进行中，请稍候")?;
+    // busy 心跳 RAII：panic 也能复位，避免「生成中」残留
+    let _busy = crate::store::BusyGuard::new(state, "fallback-llm");
     let result = generate_inner(state, body, mode);
-    // 兜底：任何早退路径若漏了 prog_end，前端会永远停在「生成中」的浮层上
-    if result.is_err() {
-        prog_end(None);
+    // 兜底：任何早退路径若漏了 prog_end，前端会永远停在「生成中」的浮层上；
+    // 同时把错误原因写进进度，恢复中的前端才能显示「为什么失败」
+    if let Err((_, msg)) = &result {
+        prog_end(Some(msg));
     }
-    write_heartbeat(state, false, "fallback-llm");
-    GENERATING.store(false, Ordering::SeqCst);
     result
 }
 
@@ -535,6 +579,7 @@ fn now_ms() -> u64 {
 }
 
 fn prog_begin(topic: &str, depth: u64, note: &str) {
+    touch_gen();
     if let Ok(mut p) = prog().lock() {
         p.active = true;
         p.pct = 2;
@@ -547,6 +592,7 @@ fn prog_begin(topic: &str, depth: u64, note: &str) {
 }
 
 fn prog_set(pct: u64, phase: &str, note: &str) {
+    touch_gen();
     if let Ok(mut p) = prog().lock() {
         p.pct = p.pct.max(pct.min(100));
         p.phase = phase.to_string();
@@ -1143,16 +1189,16 @@ pub fn evaluate(
     body: &Value,
     allow_external: bool,
 ) -> Result<Value, (u16, String)> {
-    if !allow_external && external_present(state) {
+    if !allow_external && crate::llm::external_takes_over(state) {
         return Err((409, GUARDED_MSG.into()));
     }
     if GENERATING.swap(true, Ordering::SeqCst) {
         return Err((429, "有生成任务正在进行中，请稍后再评估".into()));
     }
-    write_heartbeat(state, true, "evaluate");
+    let _guard = GenGuard;
+    touch_gen();
+    let _busy = crate::store::BusyGuard::new(state, "evaluate");
     let result = evaluate_inner(state, body);
-    write_heartbeat(state, false, "evaluate");
-    GENERATING.store(false, Ordering::SeqCst);
     result
 }
 
@@ -1505,7 +1551,7 @@ pub fn chat(
     body: &Value,
     allow_external: bool,
 ) -> Result<Value, (u16, String)> {
-    if !allow_external && external_present(state) {
+    if !allow_external && crate::llm::external_takes_over(state) {
         return Err((409, GUARDED_MSG.into()));
     }
     let message = body
@@ -1532,10 +1578,10 @@ pub fn chat(
     if GENERATING.swap(true, Ordering::SeqCst) {
         return Err((429, "有生成任务正在进行中，请稍候".into()));
     }
-    write_heartbeat(state, true, "fallback-llm");
+    let _guard = GenGuard;
+    touch_gen();
+    let _busy = crate::store::BusyGuard::new(state, "fallback-llm");
     let result = chat_inner(state, body, message, &mut graph, &empty);
-    write_heartbeat(state, false, "fallback-llm");
-    GENERATING.store(false, Ordering::SeqCst);
     result
 }
 

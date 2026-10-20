@@ -164,6 +164,8 @@ Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单
 | POST | `/api/queue/consume` | 写回并幂等出队（expand / new-topic） |
 | POST | `/api/queue/done` | 只出队不写内容（evaluate / 未知 type） |
 | POST | `/api/queue/clear` | 清空队列 |
+| GET | `/api/queue/tasks` | 看板「待办任务」列表（带 等待中/处理中 状态，不刷新心跳） |
+| POST | `/api/queue/remove` | 手动删除单条待办（看板面板用） |
 | POST | `/api/generate` | 整树生成 / 展开；外部 AI 在场时自动转为入队 |
 | POST | `/api/evaluate` | 四维评估；外部 AI 在场时转为入队 |
 | POST | `/api/chat` | 对话改图；外部 AI 在场时转为入队 |
@@ -185,6 +187,12 @@ Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单
 | GET | `/api/mcp/info` | MCP 启动命令、客户端配置、工具清单 |
 | POST | `/api/mcp/test` | 冒烟测试 MCP 进程 |
 | POST | `/api/llm/probe` | 探测模型供应商（无状态转发，不落盘） |
+| GET/POST | `/api/llm/enabled` | 读 / 写内置兜底模型开关（与托盘菜单同一状态源） |
+| GET/POST | `/api/engine` | 读 / 写生成引擎选择（builtin / custom / external），服务端所有分流的唯一判据 |
+| POST | `/api/track` | 使用统计埋点：内存功能计数，退出时随 exit 事件一次性上报 htsj |
+| GET | `/api/update/status` | 自动更新状态机 + 本机版本 |
+| POST | `/api/update/check` | 手动检查更新（后台线程执行，结果轮询 status） |
+| POST | `/api/update/apply` | 确认更新：下载安装包 → 静默安装 → 自动重启 |
 
 ## 已知限制
 

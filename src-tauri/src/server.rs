@@ -249,6 +249,43 @@ fn route(
             "/api/progress" => {
                 return Ok(crate::brainstorm::progress_snapshot());
             }
+            "/api/queue/tasks" => {
+                // 看板「待办任务」面板的数据源：列出队列 + 状态标注。
+                // 注意不刷新心跳、不记 poll——这是用户在看看板，不是外部 AI 在取活。
+                let items = read_jsonl(&state.queue_path(), Some(100));
+                let generating = crate::store::busy_now(state);
+                let tasks: Vec<Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| {
+                        let mut o = it.clone();
+                        let typ = it.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        let title = match typ {
+                            "expand" => format!(
+                                "展开节点：{}",
+                                it.get("label").and_then(|x| x.as_str()).unwrap_or("(未命名)")
+                            ),
+                            "new-topic" => format!(
+                                "生成主题：{}",
+                                it.get("topic").and_then(|x| x.as_str()).unwrap_or("(未命名)")
+                            ),
+                            "evaluate" => "四维评估".to_string(),
+                            "chat" => "AI 对话改图".to_string(),
+                            other => other.to_string(),
+                        };
+                        o["title"] = json!(title);
+                        o["status"] = json!(if i == 0 && generating { "处理中" } else { "等待中" });
+                        o
+                    })
+                    .collect();
+                return Ok(json!({
+                    "ok": true,
+                    "tasks": tasks,
+                    "generating": generating,
+                    "engine": crate::llm::engine_mode(&state.data_dir),
+                    "count": tasks.len()
+                }));
+            }
             "/api/trash" => {
                 return Ok(json!({ "ok": true, "items": trash_list(state) }));
             }
@@ -274,11 +311,16 @@ fn route(
             }
             "/api/agent-status" => {
                 let mut v = agent_status(state, port);
-                // 兜底模型开关：前端据此把「离线」细分为「未连接但有兜底」
                 if let Some(obj) = v.as_object_mut() {
+                    // 兜底模型开关：前端据此把「离线」细分为「未连接但有兜底」
                     obj.insert(
                         "fallback".into(),
                         json!(crate::llm::is_enabled(&state.data_dir)),
+                    );
+                    // 当前引擎：前端状态灯/值守面板按它决定显示哪一套
+                    obj.insert(
+                        "engine".into(),
+                        json!(crate::llm::engine_mode(&state.data_dir)),
                     );
                 }
                 return Ok(v);
@@ -291,6 +333,12 @@ fn route(
                     "ok": true,
                     "prompt": crate::store::build_watch_prompt(port)
                 }));
+            }
+            "/api/llm/enabled" => {
+                return Ok(json!({ "ok": true, "enabled": crate::llm::is_enabled(&state.data_dir) }));
+            }
+            "/api/engine" => {
+                return Ok(json!({ "ok": true, "engine": crate::llm::engine_mode(&state.data_dir) }));
             }
             "/api/health" => {
                 // 外部 AI 的第一步就是探活：这本身就是「接上了」的信号
@@ -320,8 +368,17 @@ fn route(
                     "queueCount": count_jsonl(&state.queue_path()),
                     "eventCount": count_jsonl(&state.event_path()),
                     "generating": GENERATING.load(Ordering::Relaxed),
-                    "model": model
+                    "model": model,
+                    "version": crate::updater::current_version()
                 }));
+            }
+            "/api/update/status" => {
+                return Ok(crate::updater::status(state));
+            }
+            "/api/update/check" => {
+                // 异步：起后台线程检查，结果经 /api/update/status 轮询
+                let started = crate::updater::spawn_manual_check(std::sync::Arc::clone(state));
+                return Ok(json!({ "ok": started, "checking": true }));
             }
             _ => {}
         }
@@ -585,6 +642,36 @@ fn route(
                     .unwrap_or("");
                 return Ok(crate::llm::probe(base_url, api_key));
             }
+            "/api/llm/enabled" => {
+                // 兜底模型开关（与托盘菜单同一状态源 llm.json enabled）
+                let on = payload
+                    .get("enabled")
+                    .and_then(|e| e.as_bool())
+                    .ok_or((400, "需要 enabled（bool）".into()))?;
+                let ok = crate::llm::set_enabled(&state.data_dir, on);
+                return Ok(json!({ "ok": ok, "enabled": on }));
+            }
+            "/api/engine" => {
+                // 生成引擎选择的唯一真相源：builtin / custom / external。
+                // 前端下拉与「模型接入」面板都往这里写，服务端所有分流都读它。
+                let mode = payload
+                    .get("engine")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("");
+                if !crate::llm::set_engine(&state.data_dir, mode) {
+                    return Err((400, "engine 必须是 builtin / custom / external".into()));
+                }
+                return Ok(json!({ "ok": true, "engine": mode }));
+            }
+            "/api/track" => {
+                // 使用统计埋点：前端功能入口调用，内存计数，退出时随 t=exit 一次性上报
+                let f = payload
+                    .get("f")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                crate::stats::track(f);
+                return Ok(json!({ "ok": true }));
+            }
             "/api/mcp/test" => {
                 // 自握手测试：拉起自身 --mcp 子进程做 initialize + tools/list，
                 // 返回协议版本与工具清单（对齐 SpriteSheetTool 的「测试连接」）
@@ -758,10 +845,24 @@ fn route(
                 write_text_atomic(&state.queue_path(), "").map_err(|e| (500, e))?;
                 return Ok(json!({ "ok": true, "total": 0 }));
             }
+            "/api/queue/remove" => {
+                // 手动删除单条待办（看板「待办任务」面板用；外部 AI 也用 queue/done 出队）
+                let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "id 必填".into()));
+                }
+                let _guard = state.write_lock.lock().unwrap();
+                let removed = queue_remove(state, id);
+                return Ok(json!({
+                    "ok": true,
+                    "removed": removed,
+                    "total": count_jsonl(&state.queue_path())
+                }));
+            }
             "/api/generate" => {
                 // 外部 AI 值守中：内置模型一律不参与，请求转投队列，
                 // 由外部 AI 取走后写回（整树重做也走 new-topic + replace）。
-                if external_present(state) {
+                if crate::llm::external_takes_over(state) {
                     let mode = payload.get("mode").and_then(|m| m.as_str()).unwrap_or("");
                     if mode == "expand" {
                         return enqueue(
@@ -783,7 +884,7 @@ fn route(
                 return crate::brainstorm::generate(state, &payload, false);
             }
             "/api/evaluate" => {
-                if external_present(state) {
+                if crate::llm::external_takes_over(state) {
                     return enqueue(
                         state,
                         "evaluate",
@@ -795,7 +896,7 @@ fn route(
                 return crate::brainstorm::evaluate(state, &payload, false);
             }
             "/api/chat" => {
-                if external_present(state) {
+                if crate::llm::external_takes_over(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
                     return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
                 }
@@ -968,6 +1069,25 @@ fn route(
                     "heartbeat": { "ts": ts, "iso": now_iso(), "busy": busy }
                 }));
             }
+            "/api/update/apply" => {
+                let url = payload
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if url.is_empty() {
+                    return Err((400, "需要 url（来自 /api/update/status）".into()));
+                }
+                return match crate::updater::spawn_apply(std::sync::Arc::clone(state), &url) {
+                    Ok(()) => Ok(json!({ "ok": true, "phase": "downloading" })),
+                    Err(e) => Err((400, e)),
+                };
+            }
+            // 容错：检查更新本质是 GET（见上方 GET 分支），这里也接受 POST
+            "/api/update/check" => {
+                let started = crate::updater::spawn_manual_check(std::sync::Arc::clone(state));
+                return Ok(json!({ "ok": started, "checking": true }));
+            }
             _ => {}
         }
     }
@@ -1014,6 +1134,34 @@ fn enqueue(
     if let Some(Value::Object(ex)) = extra {
         for (k, v) in ex {
             item.insert(k, v);
+        }
+    }
+    // 入队去重：同一类任务、同一目标/内容已经在队列里等待时不再追加。
+    // 之前重复点「发送 / 生成」会把一模一样的任务塞成好几条（截图里的 3 条 AI 对话改图）。
+    let sig_val = ["message", "nodeId", "topic"]
+        .iter()
+        .find_map(|k| payload.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()));
+    if let Some(val) = sig_val {
+        if let Ok(text) = std::fs::read_to_string(state.queue_path()) {
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    let same_type = v.get("type").and_then(|t| t.as_str()) == Some(kind);
+                    let same_val = ["message", "nodeId", "topic"]
+                        .iter()
+                        .any(|k| v.get(*k).and_then(|x| x.as_str()) == Some(val));
+                    if same_type && same_val {
+                        let exist_id =
+                            v.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                        return Ok(json!({
+                            "ok": true, "queued": true, "duplicate": true,
+                            "id": exist_id, "queueLength": count_jsonl(&state.queue_path())
+                        }));
+                    }
+                }
+            }
         }
     }
     append_jsonl(&state.queue_path(), &Value::Object(item)).map_err(|e| (500, e))?;
