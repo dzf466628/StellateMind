@@ -1,224 +1,197 @@
-# StellateMind
+<!--
+README · GitHub 介绍风格（按 dudu-craft templates/README.template 结构）
+徽章版本与 src-tauri/tauri.conf.json 的 version 保持一致（版本号单一来源）
+截图占位：docs/images/shot-*.png（真机截图后替换）
+-->
 
-本地运行的 3D 神经球 / 2D 思维导图头脑风暴看板，**Windows 桌面应用**。
+<div align="center">
 
-设计前提：**生成器不在应用里。** 界面负责表达意图与呈现结果，内容由接上的外部 AI 生成。桌面版另带一个可选的兜底模型，外部 AI 一接上就自动让路。数据全部留在本机，HTTP 服务只监听 `127.0.0.1`。
+<img src="vendor/app-icon.png" width="96" alt="StellateMind">
 
-配套的技能说明见 [SKILL.md](SKILL.md)（给外部 AI 看）；本文件面向人，偏操作与接口。
+# StellateMind · 星芒脑图
 
-## 运行形态
+**把想法展开成一棵会呼吸的树 —— 3D 神经球 / 2D 思维导图头脑风暴看板**
 
-只有桌面版（Tauri 2 + WebView2）。窗口就是看板，同时在本机起一个 HTTP API 供外部 AI 读写。
+[![version](https://img.shields.io/badge/version-v1.1.24-5CC8F0?style=flat-square)](https://github.com/dzf466628/StellateMind/releases)
+[![license](https://img.shields.io/badge/license-GPL--3.0-73df9a?style=flat-square)](LICENSE)
+[![tauri](https://img.shields.io/badge/Tauri-2-FFC131?style=flat-square)](https://v2.tauri.app/)
+[![windows](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square)]()
+[![mcp](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)]()
+[![website](https://img.shields.io/badge/website-duadu.cc-ff879c?style=flat-square)](https://duadu.cc)
 
-| 项 | 值 |
-| --- | --- |
-| 启动 | 双击 `StellateMind.exe` 或 `Start-StellateMind.bat` |
-| 数据目录 | `%APPDATA%\com.stellatemind.app` |
-| HTTP API | `http://127.0.0.1:3210`（被占用自动 +1，最多 20 次） |
-| 前端 | 构建时由 `build.rs` 从 `index.html` 复制到 `desktop-dist/` 并打进 exe |
-| MCP | `StellateMind.exe --mcp`（stdio，无窗口） |
+<sub>一个编程小白用 AI 捣鼓出来的工具，代码可能稀烂但真心好用 · 觉得有用点个 ⭐ Star</sub>
 
-没有 Node 服务端，也不需要 Node 运行时。
+</div>
 
-## 目录结构
+StellateMind 是一款本地运行的头脑风暴看板：脑图数据全部存在本机，一个 HTTP 服务只监听
+`127.0.0.1` 供 AI 读写，**生成器不在应用里——你接上的那个 AI 才是生成器**。桌面版另带一个可选的
+内置兜底模型，外部 AI 一接上就自动让路。
 
-```
-StellateMind/
-├── SKILL.md                 外部 AI 的操作说明（技能入口）
-├── index.html               3D / 2D 看板前端（单文件，构建时打进 exe）
-├── vendor/three.min.js      three.js r150
-├── examples/demo-topic.json 首次启动的示例主题（编译期 include_str!）
-├── src-tauri/               Rust 应用：HTTP 服务 / 数据层 / 内置模型 / MCP / 托盘
-├── desktop-dist/            build.rs 生成的前端暂存目录（gitignore）
-├── scripts/watch-queue.py   值守用长轮询脚本（可选，外部 AI 用）
-├── Start-StellateMind.bat   启动器
-├── StellateMind.exe         可直接运行的构建产物
-└── 运行时数据（在 %APPDATA%\com.stellatemind.app）：
-    ├── topics/<主题>.json   每个主题的图数据（唯一真相源）
-    ├── current.txt          当前活跃主题名
-    ├── pending.jsonl        生成请求队列（FIFO，每条带唯一 id）
-    ├── interactions.jsonl   交互事件日志
-    ├── llm.json             兜底模型配置（含密钥，明文）
-    ├── agent.lock           写入锁
-    └── agent.heartbeat      写入者心跳（状态灯来源）
-```
+还在对着聊天窗口复制粘贴脑暴结果？发散的内容越堆越乱找不到结构？
+打开 StellateMind，**你负责发散，它负责把想法长成一棵看得见、能导出、可继续生长的树。**
 
-导出由界面直接下载（PNG / MD / 大纲 / JSON / CSV / OPML），不落到数据目录。
+---
 
-数据是**多主题**的：一主题一文件，`current.txt` 记住当前在看哪个。首次启动会写入一个 9 节点的示例主题。
+## 核心能力
 
-## 启动与关闭
+### 1. 外部 AI 驱动，兜底模型随时顶上
 
-- 双击 `StellateMind.exe`。单实例：重复启动只会把已有窗口提到前台。
-- 点窗口关闭 = **隐藏到托盘**，HTTP 服务继续跑；托盘菜单「退出」才是真退出。
-- 端口从 3210 起，被占用自动顺延。实际端口以 `GET /api/health` 的 `port` 为准，不要硬编码。
+界面只负责表达意图与呈现结果：你点「展开」，请求进队列，AI 从队列取活、写回图数据，看板每 2 秒自动刷新。
 
-### 桌面版打不开 / 窗口一片白
+- 任意支持 HTTP / MCP 的 AI 客户端都能接入（Claude Desktop、Cursor、WorkBuddy…）
+- 内置 agnes-3.0-flash 兜底模型：没接外部 AI 也能一键生成，接上了自动让路
+- 自定义供应商（OpenAI 兼容）随便换：自定义模型看不了图？内置模型先帮你把图转成文字描述再交给它
 
-窗口全白、界面一点都画不出来，是 **WebView2 的 GPU 子进程起不来**：浏览器进程会打一行
-`FATAL:...gpu_data_manager_impl_private.cc:427] GPU process isn't usable. Goodbye.` 然后直接退出。
-常见诱因是远程控制软件的虚拟显示驱动（例如向日葵的 `OrayIddDriver Device`）。
+### 2. 拖入素材，反推成结构（图片 / 表格 / Word / 文本）
 
-程序会自己认这个故障：启动时先立一个 `webview.compat` 标记，页面真的画出第一帧后就把标记删掉；
-进程在初始化阶段就没了，标记会留下，**下一次启动自动改用 `--in-process-gpu`**，之后一直保持。
+把一张人物照片拖进窗口，AI 按维度把它逆向拆解成一条递进链——**每一层都是照片里真实可见的特征，禁止编造**。
 
-- 想手动清掉记录：删 `%APPDATA%\com.stellatemind.app\webview.compat` 后重启。
-- 想根治：设备管理器 → 显示适配器 → 禁用虚拟显示设备，或更新显卡驱动。
+- 单张图片 → 一条主线（基调 → 服装 → 姿态 → 场景），多张图片 → 每张一条支线、共用维度
+- 表格 / Word / 文本拖进来，分支只从材料里提炼，不凭空发散
+- 全程真进度：解析第几张图、归纳大纲、流式输出字数，浮层上实时可见
 
-### AI 显示在线，但点了按钮没反应
+### 3. 3D 神经球 / 2D 思维导图双视图
 
-最常见的情况：把连接命令粘给某个 AI 后，它探了个活、看了一眼队列，回了句「我准备好了」就收工。
-心跳因此新鲜几十秒，状态灯是绿的，可你再点按钮进的队列没人取——**看着在线，实际不会动**。
+同一份数据两种呈现：3D 神经球适合纵观全貌，2D 导图适合精读与整理。
 
-光靠提示词管不住，所以软件自己也判定：
+- 六种导出：PNG / Markdown / 大纲 / JSON / CSV / OPML
+- 主题回收站、节点收藏、评估打分、交互事件全部落盘
+- 亮色 / 暗色主题跟随系统
 
-- `/api/queue` 每次被拉取都会单独打点，写回动作另记一次。
-- 心跳新鲜、队列里压着活、却十几秒没人来拉 → `stalled: true`。
-- 状态灯从绿变**橙色「AI 没在取任务 · 待办 N」**，并每 60 秒提醒一次；点状态灯可以复制**催办指令**。
-- 点按钮提交请求时，如果检测到外部 AI 已不在轮询，提示语会直接换成催办指引。
+### 4. 队列与值守：让外部 AI 真正干起活来
 
-判定阈值：12 秒没拉队列算断了轮询；取走一条后 90 秒内的沉默算正常生成，不误报。
+对话式 AI 是回合制的，看板把「值守」做成可交付的东西：
 
-### 值守：为什么必须交给子智能体
+- 队列幂等（`requestId`），重复写回不重复生成；断线检测让「假装在线」的 AI 无处遁形（状态灯变橙提醒）
+- 一键复制「子智能体值守任务书」+ 85 秒长轮询脚本，派给任何支持后台任务的宿主
+- 完整 MCP 服务器（18 个工具）：`StellateMind.exe --mcp`，stdio 直连
 
-对话式 AI 是**回合制**的：回完一句话，这一轮就结束了，循环跟着停。「查一次就回『队列是空的』」
-多半不是它不听话，是宿主压根不给它常驻。所以看板不只提醒，还把值守做成可交付的东西：
+---
 
-- `scripts/watch-queue.py`：一次调用等 85 秒的长轮询，有活就打印 `JOB {json}`。
-- `GET /api/watch-prompt`：返回一段现成的子智能体任务书（循环命令 + 四种 type 的写回格式 + 数据约束）。
-- 界面右上角点状态灯 → **「复制值守子智能体指令」**，一键拿到上面那段。
-- 脚本的 `--tag` 每轮换个数字：不少宿主有「重复调用」检测，参数完全一样会被判成空转而打断。
+## 四步上手
 
-## 数据与写回协议
+| 步骤 | 动作 | 说明 |
+|------|------|------|
+| **1** | 下载安装包 | Windows 10/11 64 位，免运行时，安装即用 |
+| **2** | 双击启动 | 首次启动自带示例主题；关窗口 = 收进托盘，真退出用托盘菜单 |
+| **3** | 接上 AI（可选） | 点右上角状态灯复制连接命令，粘给任意 AI 会话；或设置里开启内置兜底模型 |
+| **4** | 开始脑暴 | 新建主题 → 一键生成 / 右键节点展开 / 拖入素材反推 → 导出 |
 
-外部 AI 通过 HTTP 写回，`requestId` 是幂等的关键：
+---
 
-```http
-POST /api/queue/consume
-{"requestId":"q_xxx","type":"expand","nodeId":"b1","branches":[{"label":"新分支","detail":"说明"}]}
-```
+## 快速开始
 
-```http
-POST /api/queue/consume
-{"requestId":"q_xxx","type":"new-topic","topic":"新主题",
- "branches":[{"label":"一级","detail":"..","children":[{"label":"二级","detail":".."}]}]}
-```
+### 下载安装包
 
-要点：
+前往 [软件官网](https://duadu.cc) 获取最新 Windows 安装包，或到
+[Releases](https://github.com/dzf466628/StellateMind/releases) 页面下载。
 
-- `requestId` 取 `GET /api/queue` 返回的 `items[].id`。重复执行不会重复生成，已被别人处理过会返回 `skip:true`。
-- `added:0` = 给的分支全部与已有子节点重名。不算失败，请求已出队。
-- 报错里带「该请求已出队」= 目标节点/主题在生成期间被删了，服务端已移出队列，别重发。
-- **覆盖保护**：`new-topic` 遇到已存在且非空的主题会 409；整块重做要显式 `"replace":true`。
-- 校验：`label` 必填非空（超 40 字截断），`detail` 截断 120 字，写盘前必须恰好一个根节点。
-- 写入使用「临时文件 + rename」原子替换，中断不会留下半截 JSON。
-- 评估结果先 `POST /api/meta {evaluations}`，再 `POST /api/queue/done {requestId}`。
-- 不认识的 type 也要 `POST /api/queue/done` 出队，别堵住队列。
+安装包面向 Windows 10 / 11 64 位。需要 **WebView2 运行时**（Windows 11 自带；Windows 10 如未装过装一次即可）。
+不需要 Node.js，不需要 API Key，不需要联网——生成内容的是你接上的那个 AI。
 
-### 队列停止与继续执行
-
-换生成引擎 = 换人干活，所以 `POST /api/engine` 会把队列里**等待中**的任务全部标成
-`state:"stopped"`，响应里带 `stopped:N`。
-
-- 已停止的任务**不出现在 `GET /api/queue` 里**——外部 AI 取不到，避免切走之后又把旧任务写一遍。
-- 它仍留在 `pending.jsonl`，`GET /api/queue/tasks` 里状态是「已停止」，可以继续执行或删除。
-- 如果外部 AI 手里已有一份旧结果硬要写回，`POST /api/queue/consume` 返回
-  `skip:true, stopped:true`，不写入图。
-- 看板待办面板点「继续执行」：外部 AI 模式下发 `POST /api/queue/resume` 放回等待中；
-  内置 / 自定义模式下队列没人消费，前端会按原参数用当前模型的配置重新提交一次，成功后删掉旧项。
-- 待办面板可以对没开始的任务**上移 / 下移排序**（`POST /api/queue/move`）和删除。
-- 正在执行的任务也显示在队列里，状态「处理中」：同步生成会在队列里登记一条
-  `state:"running"` 的影子记录，跑完（无论成败）自动删除；影子对外部 AI 不可见，
-  兜底线程也不会把它当任务消费。
-
-## 自检
-
-没有独立的自检脚本，两条接口就够：
-
-```bash
-curl -s http://127.0.0.1:3210/api/health
-# ok / port / workDir / topicsDir / current / nodeCount / queueCount / model / generating
-curl -s http://127.0.0.1:3210/api/agent-status
-# status(offline|online|busy) / polling / stalled / queueLength / connectCommand
-```
-
-## 构建与测试
+### 从源码构建
 
 ```powershell
+git clone https://github.com/dzf466628/StellateMind.git
+cd StellateMind
 cargo build --release --manifest-path src-tauri\Cargo.toml
-# 产物：src-tauri\target\release\StellateMind.exe，复制到根目录即可分发
+# 产物：src-tauri\target\release\StellateMind.exe
 cargo test --manifest-path src-tauri\Cargo.toml
 ```
 
-`build.rs` 每次构建都会把 `index.html`、`vendor/three.min.js`、`StellateMind.png` 刷进
-`desktop-dist/`，所以改了前端必须重新构建，光改 `index.html` 不会影响已经在跑的 exe。
+需要 Rust 1.77+（Tauri 2 要求）。`build.rs` 构建时会把 `index.html` 与 `vendor/` 刷进 `desktop-dist/` 并打进 exe。
 
-Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单根校验、评估结果规范化、
-轮询判定（只探活不取任务 / 长生成不误报）、值守任务书自洽性。
+### 启用 MCP 服务器
 
-## 操作说明
+```powershell
+# stdio 模式，无窗口；在 Claude Desktop / Cursor 等 MCP 客户端里配置：
+StellateMind.exe --mcp
+```
 
-- 左键节点：聚焦该节点邻域（3D）/ 折叠展开（2D）
-- 右键节点：菜单（收藏、AI 展开、编辑、删除、移动）
-- 拖拽：旋转视角（3D）/ 平移或摆放节点（2D）
-- 滚轮：缩放
-- 顶部滑块：调整思维发散度（0-100），会写进队列请求供 AI 参考
-- 右上角：神经球 / 导图切换、亮色模式、设置、导出
-- 左上角标题：主题下拉（列出全部主题 + 节点数 + 时间），点一下即切换
-- 状态灯：生成中 / AI 在线 / 内置模型就绪 / 未连接 / 没在取任务
+设置 → MCP 里可以复制现成的 `mcpServers` 配置段与完整工具清单（18 个工具）。
 
-## API
+---
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/api/graph` | 读当前主题的图 + mtime + 队列/事件计数 |
-| POST | `/api/graph/patch` | 改节点。不存在的 nodeId 默认为 404，新建要显式 `patch.create=true` |
-| POST | `/api/graph/delete` | 删除节点及子树（`root` 不可删，先存回收站） |
-| POST | `/api/graph/move` | 移动节点到新父节点（防环） |
-| GET | `/api/queue` | 读生成请求队列（AI 从这里取活） |
-| POST | `/api/queue` | 追加生成请求 |
-| POST | `/api/queue/consume` | 写回并幂等出队（expand / new-topic） |
-| POST | `/api/queue/done` | 只出队不写内容（evaluate / 未知 type） |
-| POST | `/api/queue/clear` | 清空队列 |
-| GET | `/api/queue/tasks` | 看板「待办任务」列表（等待中 / 处理中 / 已停止，不刷新心跳） |
-| POST | `/api/queue/remove` | 手动删除单条待办（看板面板用） |
-| POST | `/api/queue/stop` | 停止单条待办：不再被执行，留在队列里 |
-| POST | `/api/queue/resume` | 继续执行：放回等待中，并返回当前 engine |
-| POST | `/api/queue/move` | 待办排序：`{id, dir:"up"\|"down"}`，只对未开始的任务有效 |
-| POST | `/api/generate` | 整树生成 / 展开；选了外部 AI 时转为入队 |
-| POST | `/api/evaluate` | 四维评估；选了外部 AI 时转为入队 |
-| POST | `/api/chat` | 对话改图；选了外部 AI 时转为入队 |
-| POST | `/api/chat/reply` | 外部 AI 写回对话回执 |
-| POST | `/api/meta` | 写发散度、评估结果等元数据（不能覆盖 `nodes`） |
-| POST | `/api/event` | 追加交互事件 |
-| GET | `/api/topics` | 列出全部主题与当前主题 |
-| POST | `/api/topic` | 切换当前主题 |
-| POST | `/api/topic/new` | 新建空主题并切过去 |
-| POST | `/api/topic/delete` | 删除主题（进回收站） |
-| GET | `/api/trash` | 回收站列表 |
-| POST | `/api/trash/restore` | 恢复主题或分支 |
-| POST | `/api/trash/purge` | 清空回收站 |
-| GET | `/api/agent-status` | 在线 / 忙 / 离线 / 是否在取任务 / 连接命令 |
-| GET | `/api/health` | 端口、数据目录、当前主题、图与队列状态 |
-| GET | `/api/progress` | 内置模型生成进度 |
-| GET | `/api/watch-prompt` | 子智能体值守任务书 |
-| POST | `/api/heartbeat` | 只影响状态灯的心跳写口 |
-| GET | `/api/mcp/info` | MCP 启动命令、客户端配置、工具清单 |
-| POST | `/api/mcp/test` | 冒烟测试 MCP 进程 |
-| POST | `/api/llm/probe` | 探测模型供应商（无状态转发，不落盘） |
-| GET/POST | `/api/llm/enabled` | 读 / 写内置兜底模型开关（与托盘菜单同一状态源） |
-| GET/POST | `/api/engine` | 读 / 写生成引擎选择（builtin / custom / external），服务端所有分流的唯一判据 |
-| POST | `/api/track` | 使用统计埋点：内存功能计数，退出时随 exit 事件一次性上报 htsj |
-| GET | `/api/update/status` | 自动更新状态机 + 本机版本 |
-| POST | `/api/update/check` | 手动检查更新（后台线程执行，结果轮询 status） |
-| POST | `/api/update/apply` | 确认更新：下载安装包 → 静默安装 → 自动重启 |
+## 常见问题
 
-## 已知限制
+<details>
+<summary><b>窗口一片白 / 打不开？</b></summary>
 
-- 内置模型同一时刻只跑一个生成任务，第二个请求会收到 429；生成期间其他 API 不受影响，
-  进度轮询正常刷新。
-- 选了「外部 AI」但没接入时，生成请求会一直堆在待办里等（状态灯显示「等待外部 AI 接入」），
-  不会自动回落到内置模型——这是刻意的：用户选了什么就用什么。想让它立刻干活，把生成模型
-  切回内置 / 自定义；堆着的待办可在「待办任务」面板里删。
-- 仅 Windows（依赖 WebView2）。
-- API 没有鉴权，只靠绑定 `127.0.0.1` 隔离；不要把监听地址改成 `0.0.0.0`。
+是 WebView2 的 GPU 子进程起不来，常见诱因是远程控制软件的虚拟显示驱动（如向日葵的
+`OrayIddDriver`）。程序会自动识别并在下次启动改用 `--in-process-gpu` 兼容模式；
+想根治就更新显卡驱动或在设备管理器里禁用虚拟显示设备。
+
+</details>
+
+<details>
+<summary><b>状态灯橙色「AI 没在取任务」？</b></summary>
+
+AI 探了个活就收工了（看着在线，实际不会动）。点状态灯复制**催办指令**或**值守子智能体任务书**，
+把整段派给支持后台任务的宿主；判定阈值是 12 秒没拉队列。
+
+</details>
+
+<details>
+<summary><b>数据存在哪？怎么备份？</b></summary>
+
+`%APPDATA%\com.stellatemind.app`——每个主题一个 JSON 文件。备份就是复制这个目录，
+换机器整个拷过去即可。卸载时删掉程序文件夹和这个目录。
+
+</details>
+
+<details>
+<summary><b>API 有鉴权吗？</b></summary>
+
+没有，只靠绑定 `127.0.0.1` 隔离——同机进程都能访问。**不要把监听地址改成 `0.0.0.0`**。
+
+</details>
+
+<details>
+<summary><b>内置模型是什么？要付费吗？</b></summary>
+
+内置兜底模型默认走 agnes-3.0-flash（图片解析与文本生成实测可用），也可在设置里配置任意
+OpenAI 兼容供应商作为「自定义模型」。外部 AI 模式则完全由你自己的客户端出力。
+
+</details>
+
+---
+
+## 技术文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/API.md](docs/API.md) | HTTP API 全表、写回协议、队列机制、自检命令 |
+| [SKILL.md](SKILL.md) | 给外部 AI 看的操作说明（技能入口，可直接作为系统提示词） |
+| [INSTALL.md](INSTALL.md) | 安装 / 卸载 / 数据迁移细则 |
+
+---
+
+<div align="center">
+
+**[duadu.cc](https://duadu.cc)** · [GitHub](https://github.com/dzf466628/StellateMind) · [Releases](https://github.com/dzf466628/StellateMind/releases)
+
+如果这个工具对你有帮助，点个 ⭐ **Star** 支持一下吧！
+邮箱 3140992714@qq.com · 微信 vime1230 · 欢迎聊天交流
+
+本软件以 **GNU GPL v3** 开源，可自由使用、修改与再分发。改了啥好玩的欢迎告诉我一声。
+
+</div>
+
+---
+
+## 遥测说明
+
+> 做遥测就俩原因：看看有没有人用，顺便看看哪个功能该砍。有人用我就挺开心的。有 bug 或者想聊天，邮箱甩过来。
+
+本软件包含匿名使用统计上报（启动 / 心跳 / 退出三个事件 + 功能使用计数）。
+
+**上报内容（均已脱敏）：**
+- 软件版本号
+- 功能使用计数（仅功能名 + 次数，不含文件名、路径、素材内容）
+- 脱敏机器标识（MAC + 硬盘序列号拼接后 SHA256 取前 16 位，不可逆）
+- 计算机名前 5 位（其余以 `***` 替代）
+- 本机 IP 前三段（如 `192.168.0.*`）
+
+**不上报：** 任何用户文件、路径、脑图内容、个人身份信息。网络失败一律静默忽略，绝不影响软件运行。
+
+**关闭方式：** 设置环境变量 `STELLATEMIND_NO_TELEMETRY=1` 后启动，即完全不启动上报线程。

@@ -46,6 +46,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// GUI 启动时调用一次（--mcp 模式不调用）。
 /// 立即返回；采集与首轮上报全部在后台线程完成，慢了也不拖启动。
 pub fn init(data_dir: &Path) {
+    // 遥测退出开关：设了这个环境变量就完全不启动上报线程（开源版尊重用户选择）
+    if std::env::var("STELLATEMIND_NO_TELEMETRY").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+        return;
+    }
     let _ = START.set(Instant::now());
     let _ = FEAT.set(Mutex::new(HashMap::new()));
     let dir = data_dir.to_path_buf();
