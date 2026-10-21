@@ -403,6 +403,19 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         let img_total = images.as_array().map(|a| a.len()).unwrap_or(0);
         let mut image_desc = String::new();
         if has_images {
+            // 文字素材的「分析」发生在生成阶段（流式），这里先如实报告载入量
+            let text_chars: usize = materials
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("text").and_then(|x| x.as_str()))
+                        .map(|s| s.chars().count())
+                        .sum()
+                })
+                .unwrap_or(0);
+            if text_chars > 0 {
+                prog_set(3, "prepare", &format!("文字素材已载入（共 {text_chars} 字）…"));
+            }
             prog_set(4, "prepare", &format!("正在解析图片素材（共 {img_total} 张）…"));
             let parsed_desc = crate::llm::describe_images(state, &images, &|msg: &str| {
                 // 真进度：每识别一张图回调两次（开始/完成），百分比随完成张数推进
@@ -416,7 +429,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
                     None => 0,
                 };
                 let pct = 4 + (done_n * 14 / img_total.max(1));
-                prog_set(pct.min(18), "prepare", &format!("解析图片素材（共 {img_total} 张）：{msg}"));
+                prog_set((pct.min(18)) as u64, "prepare", &format!("解析图片素材（共 {img_total} 张）：{msg}"));
             });
             match parsed_desc {
                 Ok(desc) if !desc.trim().is_empty() => {
@@ -816,7 +829,7 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
     // 图片反推规则三态：单图=严格单线；多图=每张图一条支线（每层节点数=图片数）；无图=通用
     let rule4: String = if single {
-        "4) 这是一次【图片反推·单图】：把这张图片逆向拆解成一条构建链——**每一层是一个类别维度，层与层之间绝不允许混类**；该类别下画面中有几个同类元素，这一层就并列几个节点（如同时戴耳环和项链，配饰层就 2 个节点；只有一件就 1 个节点）；所有 label/detail 必须取自材料或图片描述中真实可见的特征；材料中的【要点大纲】是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
+        "4) 这是一次【图片反推】——形态是「主干 + 旁支」：**层级序列按该维度下画面中元素数量从少到多排序**（基调、发型这类唯一的维度在前，配饰、道具、场景细节这类元素多的维度在后）；**每一层选最稳、最明细的一个元素作为主干节点**（视觉上最核心、最能自然承接下一层的）继续连接下一层维度；**同层其余同类元素作为旁支节点**挂在主干旁；**旁支如果图片里有对应内容也可以继续生长子层，但其下所有内容同样必须来自图片真实可见的特征，严禁编造**；材料中的【要点大纲】是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
     } else if img_count >= 2 {
         format!(
             "4) 【图片反推·多图】：材料中有 {img_count} 张图片的独立描述（【图片 1】到【图片 {img_count}】）。层级序列 layers 是所有图片共用的维度；**每一层的子节点必须恰好 {img_count} 个，按编号顺序每张图片各对应一个节点**；每个节点的 label/detail 只能使用对应那张图片描述里的特征，图片之间不得混用特征；"
@@ -825,7 +838,7 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
         "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；".to_string()
     };
     let rule5 = if single {
-        "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根）；最末层每个节点的 detail 是从根到它完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
+        "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根）；每个**末梢节点**（没有子节点的节点）的 detail 是从根到它完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
     } else {
         "5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；"
     };
@@ -995,8 +1008,7 @@ fn build_restructure_messages(
 }
 
 /// 把模型返回的链式结构归一化成 {root:{...}} + layers
-/// 层内容量兜底：每层子节点超过 cap 时截断（防模型输出失控）。
-/// 单图反推 cap=4（同层允许多个同类元素并列，如多件配饰）；多图 cap=图片张数。
+/// 多图反推的层内容量兜底：每层子节点数超过图片张数时截断（每图一个节点）。
 fn prune_chain_layer_cap(node: &mut Value, cap: usize) {
     if cap == 0 {
         return;
@@ -1011,20 +1023,17 @@ fn prune_chain_layer_cap(node: &mut Value, cap: usize) {
     }
 }
 
+
+
 fn normalize_chain_tree(tree: &Value, fallback: &str, single: bool, img_count: usize) -> Option<(Value, Vec<String>)> {
     if let Some(root) = tree.get("root") {
         if root.is_object() {
             let mut root_val = root.clone();
-            // 层内容量：单图反推每层最多 4 个同类并列元素；多图每层=图片张数
-            let cap = if single {
-                Some(4)
+            // 层内容量兜底：单图反推每层最多 4 个节点（主干 + 同类旁支）；多图每层=图片张数
+            if single {
+                prune_chain_layer_cap(&mut root_val, 4);
             } else if img_count >= 2 {
-                Some(img_count)
-            } else {
-                None
-            };
-            if let Some(c) = cap {
-                prune_chain_layer_cap(&mut root_val, c);
+                prune_chain_layer_cap(&mut root_val, img_count);
             }
             let layers: Vec<String> = tree
                 .get("layers")
