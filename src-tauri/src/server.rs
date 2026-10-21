@@ -954,7 +954,9 @@ fn route(
                         state,
                         "new-topic",
                         &payload,
-                        &["topic", "structure", "depth", "requirement", "divergeLevel"],
+                        // materials/images 必须随队列入队：否则忙时（如自动评估在跑）
+                        // 排队的生成拿不到材料，模型对着乱码文件名凭空发散
+                        &["topic", "structure", "depth", "requirement", "divergeLevel", "materials", "images"],
                         Some(json!({ "replace": mode != "new", "mode": mode })),
                     );
                 }
@@ -1600,6 +1602,26 @@ mod routing_tests {
             .filter_map(|v| v["id"].as_str().map(String::from))
             .collect();
         assert_eq!(ids, vec!["q_w".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 忙时入队的整树生成必须带上材料与图片：丢了 = 模型对着乱码主题名凭空发散
+    #[test]
+    fn busy_generate_keeps_materials_and_images() {
+        let (state, dir) = temp_state("matq");
+        crate::store::GENERATING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let payload = json!({
+            "mode": "new", "topic": "照片脑图", "depth": 3,
+            "materials": [{ "name": "a.txt", "text": "材料要点内容" }],
+            "images": ["data:image/jpeg;base64,xxx"]
+        });
+        let out = route(&state, &Method::Post, "/api/generate", || payload.clone()).unwrap();
+        crate::store::GENERATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(out["queued"], json!(true));
+        let raw = std::fs::read_to_string(state.queue_path()).unwrap();
+        assert!(raw.contains("材料要点内容"), "materials 应随队列入队");
+        assert!(raw.contains("data:image/jpeg"), "images 应随队列入队");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
