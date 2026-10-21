@@ -21,3 +21,6 @@ node_modules/
 /StellateMind_*.exe
 /StellateMind.exe.bak*
 *.pre-port.bak
+
+# 安装包不进仓库（dist-upload 只保留本地最新，上传 NAS 更新走手动）
+dist-upload/
