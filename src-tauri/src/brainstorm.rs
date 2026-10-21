@@ -403,7 +403,22 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         let img_total = images.as_array().map(|a| a.len()).unwrap_or(0);
         let mut image_desc = String::new();
         if has_images {
-            match crate::llm::describe_images(state, &images) {
+            prog_set(4, "prepare", &format!("正在解析图片素材（共 {img_total} 张）…"));
+            let parsed_desc = crate::llm::describe_images(state, &images, &|msg: &str| {
+                // 真进度：每识别一张图回调两次（开始/完成），百分比随完成张数推进
+                let done_n = match msg.find("已完成") {
+                    Some(pos) => msg[pos + "已完成".len()..]
+                        .trim()
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                let pct = 4 + (done_n * 14 / img_total.max(1));
+                prog_set(pct.min(18), "prepare", &format!("解析图片素材（共 {img_total} 张）：{msg}"));
+            });
+            match parsed_desc {
                 Ok(desc) if !desc.trim().is_empty() => {
                     // 描述**无条件**进材料：递进链的提示词不吃图，全靠描述；
                     // 发散树则描述 + 原图双保险（多模态 + 文字各一份）
@@ -478,7 +493,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         };
         prog_set(96, "parse", "正在解析与校验数据…");
         let norm = if structure == "chain" {
-            normalize_chain_tree(&tree, &topic, single)
+            normalize_chain_tree(&tree, &topic, single, img_total)
         } else {
             None
         };
@@ -801,7 +816,7 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
     // 图片反推规则三态：单图=严格单线；多图=每张图一条支线（每层节点数=图片数）；无图=通用
     let rule4: String = if single {
-        "4) 这是一次【图片反推·单图】：把这张图片逆向拆解成一条构建链——**任何节点都只允许 1 个子节点，整条输出必须是一条单线，绝不允许出现分叉**；选项必须取自材料或图片描述中真实可见的特征；材料中的【要点大纲】就是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
+        "4) 这是一次【图片反推·单图】：把这张图片逆向拆解成一条构建链——**每一层是一个类别维度，层与层之间绝不允许混类**；该类别下画面中有几个同类元素，这一层就并列几个节点（如同时戴耳环和项链，配饰层就 2 个节点；只有一件就 1 个节点）；所有 label/detail 必须取自材料或图片描述中真实可见的特征；材料中的【要点大纲】是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
     } else if img_count >= 2 {
         format!(
             "4) 【图片反推·多图】：材料中有 {img_count} 张图片的独立描述（【图片 1】到【图片 {img_count}】）。层级序列 layers 是所有图片共用的维度；**每一层的子节点必须恰好 {img_count} 个，按编号顺序每张图片各对应一个节点**；每个节点的 label/detail 只能使用对应那张图片描述里的特征，图片之间不得混用特征；"
@@ -810,7 +825,7 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
         "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；".to_string()
     };
     let rule5 = if single {
-        "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根），每层只有 1 个节点；最后一个叶子节点的 detail 是从根到叶完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
+        "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根）；最末层每个节点的 detail 是从根到它完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
     } else {
         "5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；"
     };
@@ -980,25 +995,36 @@ fn build_restructure_messages(
 }
 
 /// 把模型返回的链式结构归一化成 {root:{...}} + layers
-/// 单链兜底裁剪：模型没守住「每层 1 个节点」时，每层只保留第一个子节点，
-/// 硬裁成一条单线（图片反推模式要求严格单链，分叉即偏离需求）。
-fn prune_to_single_chain(node: &mut Value) {
+/// 层内容量兜底：每层子节点超过 cap 时截断（防模型输出失控）。
+/// 单图反推 cap=4（同层允许多个同类元素并列，如多件配饰）；多图 cap=图片张数。
+fn prune_chain_layer_cap(node: &mut Value, cap: usize) {
+    if cap == 0 {
+        return;
+    }
     if let Some(children) = node.get_mut("children").and_then(|c| c.as_array_mut()) {
-        if children.len() > 1 {
-            children.truncate(1);
+        if children.len() > cap {
+            children.truncate(cap);
         }
-        if let Some(first) = children.first_mut() {
-            prune_to_single_chain(first);
+        for c in children.iter_mut() {
+            prune_chain_layer_cap(c, cap);
         }
     }
 }
 
-fn normalize_chain_tree(tree: &Value, fallback: &str, single: bool) -> Option<(Value, Vec<String>)> {
+fn normalize_chain_tree(tree: &Value, fallback: &str, single: bool, img_count: usize) -> Option<(Value, Vec<String>)> {
     if let Some(root) = tree.get("root") {
         if root.is_object() {
             let mut root_val = root.clone();
-            if single {
-                prune_to_single_chain(&mut root_val);
+            // 层内容量：单图反推每层最多 4 个同类并列元素；多图每层=图片张数
+            let cap = if single {
+                Some(4)
+            } else if img_count >= 2 {
+                Some(img_count)
+            } else {
+                None
+            };
+            if let Some(c) = cap {
+                prune_chain_layer_cap(&mut root_val, c);
             }
             let layers: Vec<String> = tree
                 .get("layers")
@@ -1147,7 +1173,9 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
     if target == "chain"
         && images.as_array().map(|a| !a.is_empty()).unwrap_or(false)
     {
-        if let Ok(desc) = crate::llm::describe_images(state, &images) {
+        if let Ok(desc) = crate::llm::describe_images(state, &images, &|msg: &str| {
+            prog_set(8, "prepare", &format!("解析图片素材：{msg}"));
+        }) {
             if !desc.trim().is_empty() {
                 let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
                 if let Some(marr) = materials.as_array_mut() {
@@ -1173,7 +1201,7 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
         }
     };
     prog_set(96, "parse", "正在解析与校验数据…");
-    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false) } else { None };
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false, 0) } else { None };
     let layers: Vec<String> = if target == "chain" {
         norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
             tree.get("layers")
@@ -1302,7 +1330,7 @@ fn gen_restructure(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Va
         }
     };
     prog_set(96, "parse", "正在解析与校验数据…");
-    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false) } else { None };
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false, 0) } else { None };
     let layers: Vec<String> = if target == "chain" {
         norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
             tree.get("layers")
@@ -1923,7 +1951,7 @@ fn chat_inner(
     // 两段式：自定义供应商多半看不了图——先用内置模型把图片转成文字描述，
     // 描述作为材料交给自定义模型，既保住用户选的模型，又不会丢图片信息
     if has_images && used_custom {
-        match crate::llm::describe_images(state, &images) {
+        match crate::llm::describe_images(state, &images, &|_| {}) {
             Ok(desc) if !desc.trim().is_empty() => {
                 let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
                 if let Some(arr) = materials.as_array_mut() {

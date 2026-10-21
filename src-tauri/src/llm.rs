@@ -554,7 +554,9 @@ pub fn classify_structure(cfg: &LlmConfig, hint: &str) -> Result<(String, bool, 
 /// 用内置模型把图片转成文字描述——「图片反推」的素材来源。
 /// **逐张描述**（多图时支线要能对应到具体图片）+ 共用维度大纲：
 /// 每张图片 = 一条支线，层级维度序列由所有图片共同归纳。
-pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
+/// on_step：每个真实步骤（开始识别某张 / 识别完成 / 归纳大纲）回调一次，
+/// 浮层用它显示真进度（识别一张图要 10 秒上下，不回报就是假死）。
+pub fn describe_images(state: &AppState, images: &Value, on_step: &dyn Fn(&str)) -> Result<String, String> {
     let cfg = load_config(&state.data_dir)
         .ok_or_else(|| "内置模型未配置，无法识别图片".to_string())?;
     let mut urls: Vec<String> = Vec::new();
@@ -572,7 +574,9 @@ pub fn describe_images(state: &AppState, images: &Value) -> Result<String, Strin
     }
     // 逐张描述：每张图一次调用，输出独立分节——支线与图片一一对应
     let mut sections: Vec<String> = Vec::new();
+    let total = urls.len();
     for (i, url) in urls.iter().enumerate() {
+        on_step(&format!("正在识别第 {} / {} 张图片…", i + 1, total));
         let blocks = vec![
             json!({
                 "type": "text",
@@ -586,16 +590,18 @@ pub fn describe_images(state: &AppState, images: &Value) -> Result<String, Strin
                 sections.push(format!("【图片 {}】\n{}", i + 1, t.trim()));
             }
         }
+        on_step(&format!("已完成 {} / {} 张图片识别", i + 1, total));
     }
     if sections.is_empty() {
         return Err("图片识别失败".into());
     }
+    on_step("正在归纳素材要点大纲…");
     // 大纲：归纳所有图片共用的维度序列 + 每张图在每个维度下的特征
     // （多图 = 多条平行支线的骨架；单图 = 一条单线的骨架）
     let mut blocks2 = vec![json!({
         "type": "text",
         "text": format!(
-            "接下来依次给出 {} 张图片。请为构建「图片反推」递进链输出大纲：先归纳 3-4 个所有图片共用的描述维度（例：人物基调 → 服装造型 → 姿态动作 → 场景氛围），然后每张图片一行，格式：\n维度序列：维度1 → 维度2 → 维度3\n图片1：维度1特征（30字内）｜维度2特征｜维度3特征\n图片2：…\n每个特征必须来自对应那张图片真实可见的内容。只输出大纲，不要其他文字。",
+            "接下来依次给出 {} 张图片。请为构建「图片反推」递进链输出大纲：先归纳 3-4 个所有图片共用的描述维度（例：人物基调 → 服装造型 → 姿态动作 → 场景氛围），然后每张图片一行，格式：\n维度序列：维度1 → 维度2 → 维度3\n图片1：维度1特征（30字内）｜维度2特征｜维度3特征\n图片2：…\n每个维度下如果有**多个同类元素**（如同时戴耳环和项链、手里有画板和调色盘），用「｜」全部并列列出，有几个列几个；每个特征必须来自对应那张图片真实可见的内容。只输出大纲，不要其他文字。",
             urls.len()
         )
     })];
