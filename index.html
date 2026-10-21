@@ -1249,10 +1249,11 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     </div>
     <label class="su-label">结构</label>
     <div class="su-depths" id="suStruct">
-      <div class="su-depth on" data-s="chain" title="沿一条思路层层深入（如 ①穿搭 ②场景 ③神态），每层更具体"><svg class="sicon" viewBox="0 0 26 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="13" cy="2.6" r="1.9" fill="currentColor" stroke="none"/><path d="M13 4.8v2.1"/><circle cx="13" cy="8.8" r="1.5"/><path d="M13 10.6v2.1"/><circle cx="13" cy="14.6" r="1.5"/></svg>递进链</div>
+      <div class="su-depth on" data-s="auto" title="AI 根据材料或主题自动判断：递进链 / 发散树（人物照片会自动生成单链）"><svg class="sicon" viewBox="0 0 26 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M13 3a6 6 0 1 0 .01 0"/><path d="M13 6v3l2 2"/></svg>智能</div>
+      <div class="su-depth" data-s="chain" title="沿一条思路层层深入（如 ①穿搭 ②场景 ③神态），每层更具体"><svg class="sicon" viewBox="0 0 26 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="13" cy="2.6" r="1.9" fill="currentColor" stroke="none"/><path d="M13 4.8v2.1"/><circle cx="13" cy="8.8" r="1.5"/><path d="M13 10.6v2.1"/><circle cx="13" cy="14.6" r="1.5"/></svg>递进链</div>
       <div class="su-depth" data-s="tree" title="围绕主题向四周铺开多个方向，每个方向各自发散"><svg class="sicon" viewBox="0 0 26 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="4.5" cy="9" r="1.9" fill="currentColor" stroke="none"/><path d="M6.8 8.2L19 3.4M6.8 9H19M6.8 9.8L19 14.6"/><circle cx="20.5" cy="3.2" r="1.5"/><circle cx="20.5" cy="9" r="1.5"/><circle cx="20.5" cy="14.8" r="1.5"/></svg>发散树</div>
     </div>
-    <div class="su-hint" id="suStructHint">先定层级（如 ①穿搭 ②场景 ③神态），再一层层往下写具体</div>
+    <div class="su-hint" id="suStructHint">AI 根据材料和主题自动判断：递进链 / 发散树（人物照片自动生成单链）</div>
     <label class="su-label">分层要求（可选，逐层落实）</label>
     <textarea id="suReq" rows="3" placeholder="例如：①基调 ②人设 ③场景 ④神态（指定层级顺序；也可写每层要求）"></textarea>
     <label class="su-label">思维发散度：<span id="suDivergeTxt">平衡</span></label>
@@ -6878,10 +6879,12 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       var structs = structBox.querySelectorAll('.su-depth');
       var structHint = $('suStructHint');
       var structTexts = {
+        auto: 'AI 根据材料和主题自动判断：递进链 / 发散树（人物照片自动生成单链）',
         chain: '先定层级（如 ①穿搭 ②场景 ③神态），再一层层往下写具体',
         tree: '围绕主题铺开多个方向，每个方向各自想'
       };
       var structPh = {
+        auto: '例如：①基调 ②人设 ③场景 ④神态（指定层级顺序；也可写每层要求）',
         chain: '例如：①基调 ②人设 ③场景 ④神态（指定层级顺序；也可写每层要求）',
         tree: '例如：第一层按场景分类，第二层给具体画面，第三层落到镜头与光影'
       };
@@ -7305,7 +7308,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     api('api/generate', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
-        mode:'new', topic:topic, depth:depth, structure:'tree',
+        mode:'new', topic:topic, depth:depth, structure:'auto',
         requirement:'从提供的参考材料中提炼真实要点，不要凭空发散',
         divergeLevel: Number(($('suDiverge') || {}).value) || 50,
         materials: materials, images: images

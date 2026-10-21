@@ -382,36 +382,78 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
                 return Err((409, format!("主题「{topic}」已存在，请换一个名字")));
             }
         }
-        let structure = if body.get("structure").and_then(|s| s.as_str()) == Some("chain") {
-            "chain"
-        } else {
-            "tree"
-        };
+        let requested = body
+            .get("structure")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
         prog_begin(&topic, depth, &format!("生成「{}」", topic));
-        prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
         let mut materials = body.get("materials").cloned().unwrap_or(Value::Null);
         let mut images = body.get("images").cloned().unwrap_or(Value::Null);
-        // 整树生成带图片 + 自定义供应商：先让内置模型看图出描述，再交给自定义模型
+        // 图片识别：统一由内置模型出文字描述。custom 看不了图 → 描述当材料、原图撤下；
+        // builtin → 原图保留直接多模态，描述只用于结构判断
         let used_custom = body
             .get("llm")
             .and_then(|l| l.as_object())
             .map(|o| !o.is_empty())
             .unwrap_or(false);
-        if images.as_array().map(|a| !a.is_empty()).unwrap_or(false) && used_custom {
-            if let Ok(desc) = crate::llm::describe_images(state, &images) {
-                if !desc.trim().is_empty() {
-                    let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
-                    if let Some(arr) = materials.as_array_mut() {
-                        arr.push(entry);
-                    } else {
-                        materials = json!([entry]);
+        let has_images = images.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+        let mut image_desc = String::new();
+        if has_images {
+            match crate::llm::describe_images(state, &images) {
+                Ok(desc) if !desc.trim().is_empty() => {
+                    if used_custom {
+                        let entry = json!({
+                            "name": "图片内容（内置模型识别）",
+                            "text": desc.clone()
+                        });
+                        if let Some(arr) = materials.as_array_mut() {
+                            arr.push(entry);
+                        } else {
+                            materials = json!([entry]);
+                        }
+                        images = Value::Null;
                     }
-                    images = Value::Null;
+                    image_desc = desc;
                 }
+                _ => { /* 识别失败：custom 硬试原图；builtin 原图照常走多模态 */ }
             }
         }
+        // 智能结构选择：auto → 轻量分类（失败兜底发散树，流程不中断）
+        let (structure, single) = if requested == "auto" {
+            prog_set(4, "prepare", "AI 正在判断适合的脑图结构…");
+            let mut hint = format!("主题：{topic}\n");
+            if !requirement.is_empty() {
+                hint.push_str(&format!("要求：{requirement}\n"));
+            }
+            if let Some(arr) = materials.as_array() {
+                for m in arr.iter().take(10) {
+                    let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("材料");
+                    let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    let clip: String = text.chars().take(1500).collect();
+                    hint.push_str(&format!("材料【{name}】：{clip}\n"));
+                }
+            }
+            if !image_desc.is_empty() {
+                let d: String = image_desc.chars().take(2000).collect();
+                hint.push_str(&format!("图片内容描述：{d}\n"));
+            }
+            match crate::llm::classify_structure(&cfg, &hint) {
+                Ok((s, sg, reason)) => {
+                    let name = if s == "chain" { "递进链" } else { "发散树" };
+                    prog_set(6, "prepare", &format!("AI 判断：适合{name}（{reason}）"));
+                    (s, sg)
+                }
+                Err(_) => ("tree".to_string(), false),
+            }
+        } else if requested == "chain" {
+            ("chain".to_string(), false)
+        } else {
+            ("tree".to_string(), false)
+        };
+        prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
         let messages = if structure == "chain" {
-            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials)
+            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials, single)
         } else {
             build_new_topic_messages(&topic, depth, &requirement, diverge_level, &materials, &images)
         };
@@ -467,6 +509,8 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         state.set_current(&topic);
         prog_set(100, "done", "完成");
         prog_end(None);
+        // 材料与图片随主题持久化：切换结构重新生成时后端自动取回，不用前端重发
+        crate::store::save_attachments(state, &topic, &materials, &images);
         return Ok(json!({ "ok": true, "topic": topic, "structure": structure, "nodeCount": count }));
     }
 
@@ -734,8 +778,19 @@ fn tone_of(lvl: u64) -> &'static str {
     }
 }
 
-fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value) -> Vec<Value> {
+fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool) -> Vec<Value> {
     let tone = tone_of(diverge);
+    // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
+    let rule4 = if single {
+        "4) 这是一条【单一链】：每个节点下只给 1 个选项，选项必须来自材料或照片中真实可见的特征，层层向细节具体化；禁止发散、禁止编造材料里没有的内容；叶子节点的 detail 是从根到叶完整串联的最终描述；"
+    } else {
+        "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；"
+    };
+    let rule5 = if single {
+        "5) 层层收束：越往下越具体、越聚焦；整条链建议 4-7 层（含根），每层只有 1 个节点；"
+    } else {
+        "5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；"
+    };
     let sys = "你是一个「线性递进」头脑风暴引擎：围绕主题沿一条思路层层深入，每一层只聚焦一个维度，下一层必须站在上一层确定的语境里继续具体化——像一步步写出一段完整描述，而不是把维度平铺成并列分类。\
 严格只输出一个 JSON 对象，不要输出任何解释文字或代码块之外的内容。\
 JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"label\":\"主题\",\"detail\":\"一句话总述并点出链路（如：按 ①穿搭 ②场景 ③神态 层层递进）\",\"children\":[{\"label\":\"...\",\"detail\":\"...\",\"children\":[...]}]}}\
@@ -743,9 +798,8 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
 1) 整棵树共用同一条层级序列（layers），层名按排序原则拟定；用户指定了顺序就必须照用；\
 2) 层级排序原则：按「选择空间从小到大、对后续的约束从强到弱」——选项少、决定快、会约束后面内容的维度放最前（如 类型/基调/风格），可能性多、需要大量展开思考的维度放后面（如 剧情/细节/画面）；先收窄、后深入；\
 3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字，尽量具体、有画面感）；detail 是一句 15-40 字的说明，写清该层的具体内容；\
-4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；\
-5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；\
-6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。";
+".to_string() + rule4 + rule5 +
+"6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。";
     let user = format!(
         "主题：{}\n共 {} 层（沿层级序列从第 1 个维度递进到第 {} 个维度）\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}{}现在只输出 JSON。",
         topic,
@@ -997,11 +1051,53 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
     }
     prog_begin(&cur, depth, &format!("正在以「{}」结构重新生成…", if target == "chain" { "递进链" } else { "发散树" }));
     prog_set(6, "stream", "AI 正在重新生成，请勿关闭页面…");
-    let materials = body.get("materials").cloned().unwrap_or(Value::Null);
+    // 附件兜底：前端切换结构时不重发材料/图片，从主题附件文件里取回，
+    // 模型仍然看得到原始材料，不会因为重新生成就凭空发散
+    let mut materials = body.get("materials").cloned().unwrap_or(Value::Null);
+    let mut images = body.get("images").cloned().unwrap_or(Value::Null);
+    let body_has_m = materials.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    let body_has_i = images.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    if !body_has_m || !body_has_i {
+        let saved = crate::store::load_attachments(state, &cur);
+        if !body_has_m {
+            if let Some(arr) = saved
+                .get("materials")
+                .and_then(|m| m.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                materials = json!(arr);
+            }
+        }
+        if !body_has_i {
+            if let Some(arr) = saved
+                .get("images")
+                .and_then(|m| m.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                images = json!(arr);
+            }
+        }
+    }
+    // 递进链的提示词不吃图片：重新生成为链时先用内置模型把图转成文字描述
+    if target == "chain"
+        && images.as_array().map(|a| !a.is_empty()).unwrap_or(false)
+    {
+        if let Ok(desc) = crate::llm::describe_images(state, &images) {
+            if !desc.trim().is_empty() {
+                let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
+                if let Some(marr) = materials.as_array_mut() {
+                    marr.push(entry);
+                } else {
+                    materials = json!([entry]);
+                }
+                images = Value::Null;
+            }
+        }
+    }
     let messages = if target == "chain" {
-        build_chain_new_messages(&cur, depth, &req, level, &materials)
+        build_chain_new_messages(&cur, depth, &req, level, &materials, false)
     } else {
-        build_new_topic_messages(&cur, depth, &req, level, &materials, &Value::Null)
+        build_new_topic_messages(&cur, depth, &req, level, &materials, &images)
     };
     let max_tokens = if depth >= 4 { 20000 } else { 9000 };
     let tree = match call_llm_json(cfg, messages, max_tokens, 0.4 + (level as f64 / 100.0) * 0.6, &state.data_dir) {
@@ -1064,6 +1160,8 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
     }
     prog_set(100, "done", "完成");
     prog_end(None);
+    // 本次重生成实际使用的材料/图片回写附件：后续切换继续可用
+    crate::store::save_attachments(state, &cur, &materials, &images);
     Ok(json!({ "ok": true, "topic": cur, "structure": target, "nodeCount": data["nodes"].as_array().map(|a| a.len()).unwrap_or(0) }))
 }
 

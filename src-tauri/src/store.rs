@@ -1945,6 +1945,45 @@ pub fn queue_consume(
 /// 而 `/api/topic/new` 这类接口在 localhost 上无鉴权、且 CORS 全开，
 /// 不拦的话任何本机网页（或外部 AI 的一条错误请求）都能借它往任意目录写 json 文件，
 /// 或直接删掉别处的同名文件。实测过：`..\..\_probe` 会写到数据目录之外。
+/// 附件持久化：生成时用到的材料与图片随主题保存。
+/// 切换结构重新生成时后端自动取回，模型仍然看得到材料/图片，
+/// 不会因为前端不重发就凭空发散。
+pub fn attachments_dir(state: &AppState) -> PathBuf {
+    state.data_dir.join("attachments")
+}
+
+pub fn save_attachments(state: &AppState, topic: &str, materials: &Value, images: &Value) {
+    let has_m = materials.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    let has_i = images.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    if !has_m && !has_i {
+        return;
+    }
+    let dir = attachments_dir(state);
+    let _ = fs::create_dir_all(&dir);
+    let body = json!({
+        "topic": topic,
+        "materials": materials,
+        "images": images,
+        "savedAt": now_iso()
+    });
+    let name = safe_topic_name(topic);
+    if name.is_empty() {
+        return;
+    }
+    let _ = write_text_atomic(&dir.join(format!("{name}.json")), &body.to_string());
+}
+
+pub fn load_attachments(state: &AppState, topic: &str) -> Value {
+    let name = safe_topic_name(topic);
+    if name.is_empty() {
+        return Value::Null;
+    }
+    fs::read_to_string(attachments_dir(state).join(format!("{name}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
 pub fn safe_topic_name(name: &str) -> String {
     let mut s: String = name
         .trim()

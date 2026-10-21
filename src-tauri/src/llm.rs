@@ -517,6 +517,40 @@ fn evaluate_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<
     }
 }
 
+/// 轻量分类：根据主题与材料判断脑图结构（发散树 / 递进链 / 递进链+单链）。
+/// 只输出一个很小的 JSON；失败由调用方兜底为发散树，流程不会中断。
+pub fn classify_structure(cfg: &LlmConfig, hint: &str) -> Result<(String, bool, String), String> {
+    let sys = "你是脑图结构选择器。根据主题与材料判断适合哪种脑图结构，只输出一个 JSON 对象：\
+        {\"structure\":\"tree\"或\"chain\",\"single\":true或false,\"reason\":\"一句话理由（20字内）\"}。\
+        判断标准：\
+        - 内容呈现流程、步骤、阶段、因果递进（教程/路线图/操作手册/成长路径/计划）→ \"chain\"；\
+        - 内容是并列维度、分类、清单、对比（功能列表/分类体系/要素盘点）→ \"tree\"；\
+        - 图片描述表明是人物照片或人物设定 → \"chain\" 且 \"single\":true；\
+        - \"single\":true 表示每个节点只沿一条路径层层递进（用于照片这类已确定对象的逐层描述）；\
+        - 拿不准时选 \"tree\"、single 为 false。只输出 JSON。";
+    let msgs = vec![
+        json!({ "role": "system", "content": sys }),
+        json!({ "role": "user", "content": format!("请判断：\n{hint}") }),
+    ];
+    let text = call_llm_raw(cfg, &msgs, 200, 0.2)?;
+    let v = parse_json_loose(&text)?;
+    let s = v
+        .get("structure")
+        .and_then(|x| x.as_str())
+        .unwrap_or("tree")
+        .to_string();
+    let s = if s == "chain" { "chain".to_string() } else { "tree".to_string() };
+    let single = v.get("single").and_then(|x| x.as_bool()).unwrap_or(false) && s == "chain";
+    let reason = v
+        .get("reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect();
+    Ok((s, single, reason))
+}
+
 /// 用内置模型把图片转成文字描述——自定义供应商看不了图时的「眼睛」。
 /// 描述文本会作为材料交给用户选的模型，保留它的输出风格。
 pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
