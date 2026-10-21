@@ -9,9 +9,9 @@
 //   { "enabled": true, "baseUrl": "https://api.agnes-ai.cn/v1",
 //     "apiKey": "sk-...", "model": "agnes-3.0-flash" }
 use crate::store::{
-    append_event, chat_result_put, clean_text, external_present, now_iso, queue_consume,
-    queue_remove, read_json_file, write_heartbeat, write_text_atomic, AppState, GENERATING,
-    MAX_LABEL_CHARS,
+    append_event, chat_result_put, clean_text, external_present, local_busy_now, now_iso,
+    queue_consume, queue_remove, read_json_file, write_heartbeat, write_text_atomic, AppState,
+    GENERATING, MAX_LABEL_CHARS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -194,26 +194,23 @@ pub fn spawn_fallback(state: Arc<AppState>) {
             continue;
         };
 
-        // 内置 / 自定义引擎下，生成本来就是同步直调，队列只是「待办清单」：
-        // 不自动消费。旧版本（外部模式）遗留在队列里的任务不会自己跑起来——
-        // 必须用户明确处理（删除，或切到外部 AI 交给值守），否则会出现
-        // 「明明没点生成，却自己开始生成」。
-        if engine_mode(&state.data_dir) != "external" {
-            write_heartbeat(&state, false, FALLBACK_SOURCE);
-            std::thread::sleep(Duration::from_millis(POLL_MS * 4));
-            continue;
-        }
-
-        // 用户选了「外部 AI」且外部值守在场 → 内置完全让路：
-        // 不抢队列、不调模型、不写心跳。
-        if external_takes_over(&state) {
-            std::thread::sleep(Duration::from_millis(POLL_MS));
-            continue;
-        }
-        // 内置同步生成（整树 / 对话修改）进行中 → 让路
-        if GENERATING.load(std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(POLL_MS));
-            continue;
+        if engine_mode(&state.data_dir) == "external" {
+            // 用户选了「外部 AI」且外部值守在场 → 内置完全让路：
+            // 不抢队列、不调模型、不写心跳。
+            if external_takes_over(&state) {
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+                continue;
+            }
+            // 外部不在场：继续走下面的消费。切引擎时队列已被标停，
+            // 能跑到的只有托盘「兜底模型」手动打开后新入队的任务。
+        } else {
+            // 内置 / 自定义：本机在忙（同步生成 / 评估 / 对话）→ 让路，
+            // 等它跑完再按 FIFO 接队列。「A 在跑、B 入队、A 完成后 B 自动开始」
+            // 就是靠这里接上的；切引擎时旧任务已被标停，不会误跑。
+            if local_busy_now(&state) {
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+                continue;
+            }
         }
 
         // 写锁被 queue_consume 占用 → 让路
@@ -249,12 +246,16 @@ pub fn spawn_fallback(state: Arc<AppState>) {
 
 fn read_queue_head(state: &AppState) -> Option<Value> {
     let text = std::fs::read_to_string(state.queue_path()).ok()?;
-    // 跳过被用户停止的项：它们留在队列里等人处理，但不是「待执行」的活。
+    // 跳过两类不可执行的项：stopped（用户停的）和 running（同步生成的影子记录，
+    // 它只是给待办面板看的，真正在跑的是当前 HTTP 请求线程）。
     // 只取第一条可执行的，后面的照旧按 FIFO 走。
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v.get("state").and_then(|s| s.as_str()) != Some("stopped"))
+        .find(|v| {
+            let s = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+            s != "stopped" && s != "running"
+        })
 }
 
 fn log_error(state: &AppState, message: &str) {
@@ -285,6 +286,26 @@ fn generate_and_consume(
     if external_takes_over(state) {
         return Ok(());
     }
+    // 队列项自带 llm 覆盖（custom 模式入队时存进 item）：优先于兜底配置。
+    // 没有这一步，用户选的自定义供应商会被静默换成内置模型。
+    let cfg = job
+        .get("llm")
+        .and_then(|l| l.as_object())
+        .and_then(|l| {
+            let base = l.get("baseUrl").and_then(|b| b.as_str())?;
+            let key = l.get("apiKey").and_then(|k| k.as_str())?;
+            let model = l.get("model").and_then(|m| m.as_str())?;
+            if base.trim().is_empty() || key.trim().is_empty() || model.trim().is_empty() {
+                return None;
+            }
+            Some(LlmConfig {
+                enabled: true,
+                base_url: base.trim().trim_end_matches('/').to_string(),
+                api_key: key.trim().to_string(),
+                model: model.trim().to_string(),
+            })
+        })
+        .unwrap_or_else(|| cfg.clone());
     let job_type = job.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let request_id = job.get("id").and_then(|i| i.as_str()).unwrap_or("");
     if request_id.is_empty() {
@@ -294,7 +315,7 @@ fn generate_and_consume(
     // 四种 type 都要有人处理：只做 expand 的话，队首来一条 new-topic
     // 就会永久堵住，后面的 expand 一条也做不了。
     match job_type {
-        "expand" | "expand_request" => expand_job(state, cfg, job, request_id),
+        "expand" | "expand_request" => expand_job(state, &cfg, job, request_id),
         "new-topic" => topic_job(state, job, request_id),
         "chat" => chat_job(state, job, request_id),
         "evaluate" => evaluate_job(state, job, request_id),

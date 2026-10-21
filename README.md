@@ -126,6 +126,10 @@ POST /api/queue/consume
   `skip:true, stopped:true`，不写入图。
 - 看板待办面板点「继续执行」：外部 AI 模式下发 `POST /api/queue/resume` 放回等待中；
   内置 / 自定义模式下队列没人消费，前端会按原参数用当前模型的配置重新提交一次，成功后删掉旧项。
+- 待办面板可以对没开始的任务**上移 / 下移排序**（`POST /api/queue/move`）和删除。
+- 正在执行的任务也显示在队列里，状态「处理中」：同步生成会在队列里登记一条
+  `state:"running"` 的影子记录，跑完（无论成败）自动删除；影子对外部 AI 不可见，
+  兜底线程也不会把它当任务消费。
 
 ## 自检
 
@@ -180,6 +184,7 @@ Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单
 | POST | `/api/queue/remove` | 手动删除单条待办（看板面板用） |
 | POST | `/api/queue/stop` | 停止单条待办：不再被执行，留在队列里 |
 | POST | `/api/queue/resume` | 继续执行：放回等待中，并返回当前 engine |
+| POST | `/api/queue/move` | 待办排序：`{id, dir:"up"\|"down"}`，只对未开始的任务有效 |
 | POST | `/api/generate` | 整树生成 / 展开；选了外部 AI 时转为入队 |
 | POST | `/api/evaluate` | 四维评估；选了外部 AI 时转为入队 |
 | POST | `/api/chat` | 对话改图；选了外部 AI 时转为入队 |

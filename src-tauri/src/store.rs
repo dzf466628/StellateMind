@@ -420,6 +420,49 @@ fn write_lines_atomic(path: &Path, lines: Vec<String>) {
     let _ = write_text_atomic(path, &text);
 }
 
+/// 队列内排序：把某条任务在「未开始的任务」里上移 / 下移一位。
+///
+/// running（正在执行）的影子不参与移动——它已经在跑了，位置没有意义；
+/// 遇到解析不了的坏行直接拒绝重排，宁可不动也不把用户的队列写坏。
+pub fn queue_move(state: &AppState, request_id: &str, dir: &str) -> bool {
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state.queue_path();
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let non_empty = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let mut items: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if items.len() != non_empty {
+        return false;
+    }
+    let movable: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            let s = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+            s != "running"
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let pos = match movable.iter().position(|&i| {
+        items[i].get("id").and_then(|x| x.as_str()) == Some(request_id)
+    }) {
+        Some(p) => p,
+        None => return false,
+    };
+    let target = match dir {
+        "up" if pos > 0 => movable[pos - 1],
+        "down" if pos + 1 < movable.len() => movable[pos + 1],
+        _ => return false,
+    };
+    items.swap(movable[pos], target);
+    let lines: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+    write_lines_atomic(&path, lines);
+    true
+}
+
 /// 对话回执：外部 AI 处理完 chat 请求后写这里，前端轮询取回复。
 pub fn chat_result_path(state: &AppState) -> PathBuf {
     state.data_dir.join("chat-results.json")

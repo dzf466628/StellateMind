@@ -168,14 +168,6 @@
   .tm-meta{font-size:10.5px;color:var(--faint);white-space:nowrap;flex:none}
   .agent-status.clickable{cursor:pointer}
   .agent-status.clickable:hover{border-color:var(--accent);color:var(--text)}
-  /* 待办任务 chip（内置/自定义引擎 + 队列非空时出现） */
-  .queuechip{display:none;align-items:center;gap:5px;background:var(--panel);border:1px solid rgba(245,158,11,.5);
-    border-radius:999px;padding:4px 11px;font-size:11.5px;color:#fbbf24;cursor:pointer;flex:none}
-  .queuechip.show{display:inline-flex}
-  .queuechip b{color:#fde68a;font-weight:700}
-  .queuechip:hover{border-color:#f59e0b}
-  body.light .queuechip{background:#FFF7E0;color:#946200}
-  body.light .queuechip b{color:#946200}
   /* 值守面板里的待办任务列表 */
   .cb-tasks{margin:4px 0 10px;border-top:1px solid rgba(96,168,216,.18);padding-top:9px}
   .cb-tasks-head{font-size:11.5px;color:var(--faint);margin-bottom:6px}
@@ -459,7 +451,6 @@
     </div>
     <div class="chip struct-chip" id="structChip" title="当前主题的结构模式（新建时可在表单中切换）"></div>
     <div class="agent-status" id="agentStatus"><span class="adot"></span><span class="atxt">AI 检测中</span></div>
-    <div class="queuechip" id="queueChip" title="待办任务（点击查看 / 删除）">待办 <b id="queueChipN">0</b></div>
     <div class="vswitch">
       <div class="vopt on" data-v="neural">神经球</div>
       <div class="vopt" data-v="mindmap">导图 <span class="vcaret">▾</span></div>
@@ -1046,7 +1037,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     <div class="su-title">模型接入</div>
     <div class="su-sub">API Key 只保存在你本机浏览器（localStorage），服务器不存储、不落盘；生成请求由服务器即时转发。</div>
     <label class="su-label">当前使用</label>
-    <div class="llm-active" id="llmActive">内置引擎（NAS 自带）</div>
+    <div class="llm-active" id="llmActive">内置模型</div>
     <div class="llm-list" id="llmList"></div>
     <div class="cmodal-actions" id="llmAddRow"><button class="cm-btn" id="llmAdd">＋ 添加供应商</button></div>
     <div id="llmEdit" style="display:none;border-top:1px solid rgba(96,168,216,.15);margin-top:12px;padding-top:12px">
@@ -5926,17 +5917,18 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         var st = document.createElement('span');
         st.className = 't-st ' + (t.status === '处理中' ? 'run' : (t.stopped ? 'stop' : 'wait'));
         st.textContent = t.status || '等待中';
-        var del = document.createElement('button');
-        del.className = 't-del'; del.textContent = '删除';
-        del.addEventListener('click', function(){
-          del.disabled = true;
-          api('api/queue/remove', {
-            method:'POST', headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({ id: t.id })
-          }).then(function(){ toast('已删除该待办', 1800); cbLoadTasks(); pollAgentStatus(); })
-            .catch(function(e){ del.disabled = false; toast('删除失败：' + ((e && e.message) || e), 2400); });
-        });
         row.appendChild(ti); row.appendChild(st);
+        // 排序只对没开始的任务有意义；正在跑的位置固定、也不能删（删了只是丢显示，任务还在跑）
+        if(!t.running){
+          var up = document.createElement('button');
+          up.className = 't-go'; up.textContent = '↑'; up.title = '上移一位';
+          up.addEventListener('click', function(){ cbMoveTask(t.id, 'up', up); });
+          row.appendChild(up);
+          var down = document.createElement('button');
+          down.className = 't-go'; down.textContent = '↓'; down.title = '下移一位';
+          down.addEventListener('click', function(){ cbMoveTask(t.id, 'down', down); });
+          row.appendChild(down);
+        }
         // 已停止的任务给一个「继续执行」：外部 AI 模式下放回队列等它取；
         // 内置 / 自定义模式没人消费队列，按原参数用当前模型重新提交一次。
         if(t.stopped){
@@ -5945,10 +5937,35 @@ body.light .genwait{background:rgba(243,245,250,.92)}
           go.addEventListener('click', function(){ cbResumeTask(t, go); });
           row.appendChild(go);
         }
-        row.appendChild(del);
+        if(!t.running){
+          var del = document.createElement('button');
+          del.className = 't-del'; del.textContent = '删除';
+          del.addEventListener('click', function(){
+            del.disabled = true;
+            api('api/queue/remove', {
+              method:'POST', headers:{'Content-Type':'application/json'},
+              body: JSON.stringify({ id: t.id })
+            }).then(function(){ toast('已删除该待办', 1800); cbLoadTasks(); pollAgentStatus(); })
+              .catch(function(e){ del.disabled = false; toast('删除失败：' + ((e && e.message) || e), 2400); });
+          });
+          row.appendChild(del);
+        }
         host.appendChild(row);
       });
     }).catch(function(){ host.textContent = '读取待办失败'; });
+  }
+  // 待办排序：把未开始的任务在队列里上移 / 下移一位
+  function cbMoveTask(id, dir, btn){
+    if(btn) btn.disabled = true;
+    api('api/queue/move', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ id: id, dir: dir })
+    }).then(function(){
+      cbLoadTasks();
+    }).catch(function(e){
+      if(btn) btn.disabled = false;
+      toast('排序失败：' + ((e && e.message) || e), 2400);
+    });
   }
   // 「继续执行」：把停止的任务放回可执行，再按当前引擎决定谁来跑
   function cbResumeTask(t, btn){
@@ -6235,11 +6252,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       // 显示跟随「生成模型」下拉：内置/自定义一套（就绪 · 生成中），外部 AI 一套（在线 · 没取任务 · 未接入）
       var eng = engineKind(s && s.fallback);
       ensureEngineSync(s && s.engine, s && s.fallback);
-      // 待办 chip：内置/自定义引擎且队列非空时显示（点开可看状态、删任务）
-      var qn = s.queueLength || 0;
-      var chip = $('queueChip'), chipN = $('queueChipN');
-      if(chipN) chipN.textContent = qn;
-      if(chip) chip.classList.toggle('show', qn > 0 && eng !== 'external');
+      // 待办只在状态灯里显示（「· 待办 N」），不再有独立的角标控件
       if(eng === 'external'){
         if(s.status === 'busy'){
           el.classList.add('s-busy');
@@ -6281,11 +6294,12 @@ body.light .genwait{background:rgba(243,245,250,.92)}
           txt.textContent = '内置模型已关闭 · 点击开启' + backlog;
           el.title = '内置兜底模型已关闭（托盘菜单「兜底模型」可重新开启）' + hint;
         } else {
-          el.classList.add('s-fallback');
+          // 就绪 = 随时能干活，和「AI 在线」一样用绿色；区别只在文案
+          el.classList.add('s-online');
           txt.textContent = nm + ' · 就绪' + backlog;
           el.title = (eng === 'custom')
-            ? '生成请求直接调用「' + nm + '」；外部 AI 若接入会优先处理队列' + hint
-            : '外部 AI 未接入时由内置模型接管生成' + hint;
+            ? '生成请求直接调用「' + nm + '」；正在跑的任务结束后队列里的下一条会自动接上' + hint
+            : '外部 AI 未接入时由内置模型接管生成；正在跑的任务结束后队列里的下一条会自动接上' + hint;
         }
       }
     }).catch(function(){
@@ -7364,10 +7378,10 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     var host = $('llmList');
     host.innerHTML = '';
     var act = st.active || 'builtin';
-    $('llmActive').textContent = act === 'builtin' ? '内置引擎（NAS 自带）' : ((st.providers.filter(function(x){ return x.id === act; })[0] || {}).name || '未命名') + ' · ' + ((st.providers.filter(function(x){ return x.id === act; })[0] || {}).model || '');
+    $('llmActive').textContent = act === 'builtin' ? '内置模型' : ((st.providers.filter(function(x){ return x.id === act; })[0] || {}).name || '未命名') + ' · ' + ((st.providers.filter(function(x){ return x.id === act; })[0] || {}).model || '');
     var b0 = document.createElement('div');
     b0.className = 'llm-item';
-    b0.innerHTML = '<div class="li-main"><b>内置引擎（NAS 自带）</b><span class="li-sub">使用服务器上已配置的 Key，无需填写</span></div>';
+    b0.innerHTML = '<div class="li-main"><b>内置模型</b><span class="li-sub">无需配置，开箱即用</span></div>';
     if(act === 'builtin'){
       b0.innerHTML += '<span class="li-badge">使用中</span>';
     } else {
@@ -7581,7 +7595,6 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function settingsBind(){
     if(settingsBind._done) return;
     settingsBind._done = true;
-    $('queueChip').addEventListener('click', function(e){ e.stopPropagation(); openConnectBox(); });
     $('settingsBtn').addEventListener('click', function(e){
       e.stopPropagation();
       track('打开设置');

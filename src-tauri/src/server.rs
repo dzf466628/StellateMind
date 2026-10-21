@@ -239,11 +239,14 @@ fn route(
                 crate::store::note_poll();
                 return Ok(json!({
                     "ok": true,
-                    // 被用户「停止」的任务不出现在这里：外部 AI 不该再取它。
-                    // 它们仍留在 pending.jsonl 里，等用户在待办面板继续执行或删除。
+                    // 两类项不出现在这里：stopped（用户停的）和 running（同步生成的
+                    // 影子记录，只给待办面板看）。外部 AI 只取真正待执行的任务。
                     "items": read_jsonl(&state.queue_path(), Some(200))
                         .into_iter()
-                        .filter(|v| v.get("state").and_then(|s| s.as_str()) != Some("stopped"))
+                        .filter(|v| {
+                            let s = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                            s != "stopped" && s != "running"
+                        })
                         .collect::<Vec<_>>(),
                     // 每次拉队列都顺手提醒一句：空 items 不是收工信号。
                     // 有些 AI 会把「返回空」当成「任务做完了」，这行字就写在下一次
@@ -283,10 +286,15 @@ fn route(
                             "chat" => "AI 对话改图".to_string(),
                             other => other.to_string(),
                         };
-                        let stopped = it.get("state").and_then(|s| s.as_str()) == Some("stopped");
+                        let state_str = it.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                        let stopped = state_str == "stopped";
+                        let running = state_str == "running";
                         o["title"] = json!(title);
                         o["stopped"] = json!(stopped);
-                        o["status"] = json!(if stopped {
+                        o["running"] = json!(running);
+                        o["status"] = json!(if running {
+                            "处理中"
+                        } else if stopped {
                             "已停止"
                         } else if Some(i) == first_live && generating {
                             "处理中"
@@ -905,6 +913,16 @@ fn route(
                     "engine": crate::llm::engine_mode(&state.data_dir)
                 }));
             }
+            "/api/queue/move" => {
+                // 待办排序：把未开始的任务在队列里上移 / 下移一位
+                let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let dir = payload.get("dir").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() || (dir != "up" && dir != "down") {
+                    return Err((400, "id 与 dir(up/down) 必填".into()));
+                }
+                let ok = crate::store::queue_move(state, id, dir);
+                return Ok(json!({ "ok": ok, "id": id, "dir": dir }));
+            }
             "/api/generate" => {
                 // 两种情况入队：用户选了「外部 AI」（一律入队），或本机正在生成
                 // （内置 / 自定义模式：正在跑的那条占着生成线程，后来的排队等它跑完，
@@ -928,7 +946,18 @@ fn route(
                         Some(json!({ "replace": mode != "new", "mode": mode })),
                     );
                 }
-                return crate::brainstorm::generate(state, &payload, false);
+                // 同步生成的也要在待办里看得到：登记 running 影子，跑完（无论成败）即删
+                let mut shadow = json!({ "type": if payload.get("mode").and_then(|m| m.as_str()) == Some("expand") { "expand" } else { "new-topic" } });
+                if let Some(o) = shadow.as_object_mut() {
+                    for k in ["nodeId", "label", "topic", "mode"] {
+                        if let Some(v) = payload.get(k) {
+                            o.insert(k.to_string(), v.clone());
+                        }
+                    }
+                }
+                return with_running_shadow(state, shadow, || {
+                    crate::brainstorm::generate(state, &payload, false)
+                });
             }
             "/api/evaluate" => {
                 // 同 /api/generate：选了外部或本机在忙都入队
@@ -941,14 +970,29 @@ fn route(
                         None,
                     );
                 }
-                return crate::brainstorm::evaluate(state, &payload, false);
+                let mut shadow = json!({ "type": "evaluate" });
+                if let Some(v) = payload.get("topic") {
+                    shadow["topic"] = v.clone();
+                }
+                return with_running_shadow(state, shadow, || {
+                    crate::brainstorm::evaluate(state, &payload, false)
+                });
             }
             "/api/chat" => {
                 if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
                     return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
                 }
-                return crate::brainstorm::chat(state, &payload, false);
+                let mut shadow = json!({ "type": "chat" });
+                if let Some(v) = payload.get("message") {
+                    shadow["message"] = v.clone();
+                }
+                if let Some(v) = payload.get("topic") {
+                    shadow["topic"] = v.clone();
+                }
+                return with_running_shadow(state, shadow, || {
+                    crate::brainstorm::chat(state, &payload, false)
+                });
             }
             "/api/queue/consume" => {
                 // 外部 AI 在活动：刷新 http 心跳，灯保持绿
@@ -1233,6 +1277,32 @@ fn random_suffix() -> String {
     format!("{:x}", t ^ (std::process::id() << 8))
 }
 
+/// 在队列里登记一条「正在执行」的影子记录，然后跑 f，结束（无论成败）立刻删除。
+///
+/// 用户要求「正在执行的任务也要显示在队列里」：同步生成不走队列消费，
+/// 没有这条影子的话待办面板看不到它。影子不是真任务——GET /api/queue 与
+/// 兜底线程都会跳过 running，只有看板的面板会把它显示成「处理中」。
+fn with_running_shadow<T>(
+    state: &Arc<AppState>,
+    mut shadow: Value,
+    f: impl FnOnce() -> T,
+) -> T {
+    let id = format!("run_{:x}_{}", now_ms(), random_suffix());
+    if let Some(o) = shadow.as_object_mut() {
+        o.insert("id".to_string(), json!(id));
+        o.insert("state".to_string(), json!("running"));
+        o.insert("ts".to_string(), json!(now_iso()));
+        o.insert("origin".to_string(), json!("ui"));
+    }
+    let _ = append_jsonl(&state.queue_path(), &shadow);
+    let out = f();
+    {
+        let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue_remove(state, &id);
+    }
+    out
+}
+
 #[cfg(test)]
 mod concurrency_tests {
     use super::*;
@@ -1435,6 +1505,87 @@ mod routing_tests {
         // 标记被真正擦掉，不是留一个 stopped=false 的字段
         let raw = std::fs::read_to_string(state.queue_path()).unwrap();
         assert!(!raw.contains("\"stopped\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内置 / 自定义模式：一条在跑时再点一个 → 入队等它跑完，而不是 429
+    #[test]
+    fn busy_generate_enqueues_next_request() {
+        let (state, dir) = temp_state("busyq");
+        // 模拟同步生成占用中（GENERATING 是进程级标志，测试进程内直接置位）
+        crate::store::GENERATING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let payload = json!({ "mode": "new", "topic": "排队主题", "depth": 3 });
+        let out = route(&state, &Method::Post, "/api/generate", || payload.clone())
+            .expect("忙时第二个请求应入队，而不是 429");
+        crate::store::GENERATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(out["queued"], json!(true));
+        assert_eq!(count_jsonl(&state.queue_path()), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// custom 模式的模型覆盖要跟着进队列：兜底线程接手时才不会静默换成内置
+    #[test]
+    fn enqueue_keeps_request_level_llm_override() {
+        let (state, dir) = temp_state("llmq");
+        crate::llm::set_engine(&dir, "external");
+        let payload = json!({
+            "mode": "expand", "nodeId": "b1",
+            "llm": { "baseUrl": "https://api.example.com/v1", "apiKey": "sk-x", "model": "test-model" }
+        });
+        let out = route(&state, &Method::Post, "/api/generate", || payload.clone()).unwrap();
+        assert_eq!(out["queued"], json!(true));
+
+        let raw = std::fs::read_to_string(state.queue_path()).unwrap();
+        assert!(raw.contains("api.example.com"), "llm 覆盖应写进队列项");
+        assert!(raw.contains("test-model"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 待办排序：未开始的任务可上移下移，running 影子不参与移动
+    #[test]
+    fn queue_move_reorders_pending_tasks() {
+        let (state, dir) = temp_state("move");
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"expand", "id":"q_1", "state":"running", "label":"跑"
+        }))
+        .unwrap();
+        append_jsonl(&state.queue_path(), &json!({"type":"expand", "id":"q_2", "label":"甲"})).unwrap();
+        append_jsonl(&state.queue_path(), &json!({"type":"expand", "id":"q_3", "label":"乙"})).unwrap();
+
+        assert!(crate::store::queue_move(&state, "q_3", "up"));
+        let raw = std::fs::read_to_string(state.queue_path()).unwrap();
+        let i2 = raw.find("q_2").unwrap();
+        let i3 = raw.find("q_3").unwrap();
+        assert!(i3 < i2, "q_3 应排到 q_2 前面");
+        assert!(raw.find("q_1").unwrap() < i3, "running 影子位置不动");
+
+        // 影子不能被移动
+        assert!(!crate::store::queue_move(&state, "q_1", "down"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GET /api/queue 不给外部 AI 看 running 影子（那是同步生成的展示记录）
+    #[test]
+    fn queue_endpoint_hides_running_shadow() {
+        let (state, dir) = temp_state("shadow");
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"expand", "id":"run_x", "state":"running", "label":"跑"
+        }))
+        .unwrap();
+        append_jsonl(&state.queue_path(), &json!({"type":"expand", "id":"q_w", "label":"等"})).unwrap();
+
+        let q = route(&state, &Method::Get, "/api/queue", || json!({})).unwrap();
+        let ids: Vec<String> = q["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(String::from))
+            .collect();
+        assert_eq!(ids, vec!["q_w".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
