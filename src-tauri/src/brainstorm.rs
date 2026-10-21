@@ -486,7 +486,9 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
                 Err(_) => ("tree".to_string(), false),
             }
         } else if requested == "chain" {
-            ("chain".to_string(), false)
+            // 手选递进链 + 图片：同样按图片反推走（单图=单线，多图=每图一支线），
+            // 不能掉回通用发散规则——之前第 1 层就分叉的漏洞就在这
+            ("chain".to_string(), has_images && img_total == 1)
         } else {
             ("tree".to_string(), false)
         };
@@ -794,8 +796,10 @@ pub fn note_stream_progress(chars: usize, max_tokens: u64) {
     let max = max_tokens.max(1) as f64;
     let frac = (chars as f64 / max).min(1.0);
     let pct = (6.0 + frac * 88.0) as u64;
-    // 节流：进度不足 2% 且字数不足 200 就不刷新
-    if pct <= p.stream_pct && chars.saturating_sub(p.stream_chars) < 200 {
+    // 节流：进度不足 2% 且字数不足 200 就不刷新；但距上次刷新超过 2 秒必刷，
+    // 否则模型输出慢时浮层会长时间冻结在同一个百分比（用户看到的就是"46% 不动"）
+    let stale = now_ms() - p.updated_at > 2000;
+    if !stale && pct <= p.stream_pct && chars.saturating_sub(p.stream_chars) < 200 {
         return;
     }
     p.stream_pct = pct;
@@ -829,7 +833,7 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
     // 图片反推规则三态：单图=严格单线；多图=每张图一条支线（每层节点数=图片数）；无图=通用
     let rule4: String = if single {
-        "4) 这是一次【图片反推】——形态是「主干 + 旁支」：**层级序列按该维度下画面中元素数量从少到多排序**（基调、发型这类唯一的维度在前，配饰、道具、场景细节这类元素多的维度在后）；**每一层选最稳、最明细的一个元素作为主干节点**（视觉上最核心、最能自然承接下一层的）继续连接下一层维度；**同层其余同类元素作为旁支节点**挂在主干旁；**旁支如果图片里有对应内容也可以继续生长子层，但其下所有内容同样必须来自图片真实可见的特征，严禁编造**；材料中的【要点大纲】是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
+        "4) 这是一次【图片反推】：把这张照片逆向拆解成一条层层深入的构建链——**第 1 层到第 3 层每层只允许 1 个节点（主干单线：基调唯一、服装唯一、姿态唯一，绝对禁止并列或列出候选）**；**从第 4 层起才允许同类并列（最多 4 个，如画面中同时存在的多件配饰、多件道具）**；维度按元素数量从少到多排列；所有 label/detail 必须取自材料或图片描述中真实可见的特征；材料中的【要点大纲】是层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
     } else if img_count >= 2 {
         format!(
             "4) 【图片反推·多图】：材料中有 {img_count} 张图片的独立描述（【图片 1】到【图片 {img_count}】）。层级序列 layers 是所有图片共用的维度；**每一层的子节点必须恰好 {img_count} 个，按编号顺序每张图片各对应一个节点**；每个节点的 label/detail 只能使用对应那张图片描述里的特征，图片之间不得混用特征；"
@@ -1025,13 +1029,34 @@ fn prune_chain_layer_cap(node: &mut Value, cap: usize) {
 
 
 
+/// 图片反推链的形态兜底（按深度）：**第 1-3 层每层只允许 1 个主干节点**——
+/// 基调/发型/服装这类维度在一张照片里事实唯一，模型列候选时在这里被硬裁回单线；
+/// 第 4 层起才允许同类并列（每层最多 4 个）。depth：root=0，children 是第 1 层。
+fn prune_image_chain(node: &mut Value, depth: u32) {
+    if let Some(children) = node.get_mut("children").and_then(|c| c.as_array_mut()) {
+        if !children.is_empty() {
+            let layer = depth + 1;
+            if layer <= 3 {
+                if children.len() > 1 {
+                    children.truncate(1);
+                }
+            } else if children.len() > 4 {
+                children.truncate(4);
+            }
+        }
+        for c in children.iter_mut() {
+            prune_image_chain(c, depth + 1);
+        }
+    }
+}
+
 fn normalize_chain_tree(tree: &Value, fallback: &str, single: bool, img_count: usize) -> Option<(Value, Vec<String>)> {
     if let Some(root) = tree.get("root") {
         if root.is_object() {
             let mut root_val = root.clone();
-            // 层内容量兜底：单图反推每层最多 4 个节点（主干 + 同类旁支）；多图每层=图片张数
+            // 形态兜底：单图反推=前 3 层严格单线、第 4 层起同类并列；多图=每层恰好图片张数
             if single {
-                prune_chain_layer_cap(&mut root_val, 4);
+                prune_image_chain(&mut root_val, 0);
             } else if img_count >= 2 {
                 prune_chain_layer_cap(&mut root_val, img_count);
             }

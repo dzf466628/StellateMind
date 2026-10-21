@@ -6632,7 +6632,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     var pal = gwPal();
     var cols = gwBallCols();
     var D = Math.max(2, Math.min(5, gw.depth || 3));
-    var L = Math.min(4, D - 1);
+    var L = Math.max(2, Math.min(4, D - 1));   // depth=2 也保底 2 层分支，粒子球不至于只有 7 个点
     var RAT = [195, 355, 520, 680];
     var CNT = [6, 20, 40, 60];
     function nrm(v){
@@ -6686,6 +6686,16 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   }
   function gwUpdate(dt, now){
     gwParts();
+    // 解析素材阶段的假进度兜底：真进度（每张图回调）间隔可能 10-40 秒，
+    // 期间按 0.5/90ms 缓慢爬到 20% 封顶，真进度来了就覆盖（gwSetPct 只升不降）
+    if(gw.crawl && (gw.pct || 0) < 20 && Date.now() - (gw.crawlTick || 0) > 300){
+      gw.crawlTick = Date.now();
+      gwSetPct((gw.pct || 0) + 0.15);
+    } else if(Date.now() - (gw.noteAt || 0) > 3000 && !gw.crawl && (gw.pct || 0) < 94 && Date.now() - (gw.crawlTick || 0) > 500){
+      // 生成段蠕动兜底：note 停留超 3 秒（后端 2 秒必刷都没刷 = 真卡了）缓慢爬向 94%
+      gw.crawlTick = Date.now();
+      gwSetPct((gw.pct || 0) + 0.4);
+    }
     gw.form = Math.max(0.03, Math.min(1, (gw.pct || 0) / 100));
     var reveal = gw.form * gw.parts.length;
     for(var i = 0; i < gw.parts.length; i++){
@@ -6779,6 +6789,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     if(depth) gw.depth = Math.max(2, Math.min(5, Number(depth) || 3));
     gw.parts = []; gw.form = 0; gw.lastTick = 0; gw.wb = false; gw.detached = false; gw.detachAt = 0; gw.t0 = performance.now();
     gw.queued = false; gw.queuedAt = 0; gw.queuedNote = ''; gw.qPolls = 0;
+    gw.crawl = false; gw.noteAt = Date.now(); gw.crawlTick = 0;
     var el;
     if(el = $('gwPct')){ el.textContent = '0%'; el.style.display = ''; }
     if(el = $('gwNote')){ el.textContent = '正在调用 AI 生成整棵灵感树，请勿关闭页面…'; el.style.display = ''; }
@@ -6809,7 +6820,14 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         gw.seen = true;
         if(d.depth && d.depth !== gw.depth){ gw.depth = Math.max(2, Math.min(5, d.depth)); gw.parts = []; }
         if(d.pct != null) gwSetPct(d.pct);
-        if(d.note){ var el = $('gwNote'); if(el) el.textContent = d.note; }
+        if(d.note){
+          var el = $('gwNote');
+          if(el){
+            if(el.textContent !== d.note){ el.textContent = d.note; gw.noteAt = Date.now(); }
+          }
+          // 解析/判断阶段开启爬行假进度；进入流式生成（有字数统计）就关闭
+          gw.crawl = /解析图片素材|文字素材已载入|正在解析|正在归纳|正在判断|正在载入/.test(d.note) && !/已输出/.test(d.note);
+        }
         gw.lastUpd = d.updatedAt || gw.lastUpd;
       } else if(gw.seen && (gw.mode === 'resume' || gw.detached)){
         if(d.phase === 'error' && d.updatedAt > (gw.detachAt || 0)){ gwFail(d.note || '生成失败，请重试'); }
