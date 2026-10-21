@@ -551,32 +551,76 @@ pub fn classify_structure(cfg: &LlmConfig, hint: &str) -> Result<(String, bool, 
     Ok((s, single, reason))
 }
 
-/// 用内置模型把图片转成文字描述——自定义供应商看不了图时的「眼睛」。
-/// 描述文本会作为材料交给用户选的模型，保留它的输出风格。
+/// 用内置模型把图片转成文字描述——自定义供应商看不了图时的「眼睛」，也是
+/// 图片反推单链的素材来源。多角度采样（细节外观 / 场景光影 / 整体风格）+
+/// 要点大纲：单次描述必然遗漏细节，并集能显著补全；大纲直接作为单链骨架。
 pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
     let cfg = load_config(&state.data_dir)
         .ok_or_else(|| "内置模型未配置，无法识别图片".to_string())?;
-    let mut blocks = vec![json!({"type":"text","text":"请仔细观察这些图片，输出**非常详细**的文字描述，供后续整理成思维导图。要求：\
-        ① 如果是人物/角色照片或设定图，必须逐个维度完整描述——人物类型与基调、发型与发色、脸型与表情神态、服装款式与颜色、配饰细节、姿态动作、背景环境、整体配色与光影氛围；颜色写明确颜色（如「雾蓝色」不要写「蓝色」），款式写具体款式；\
-        ② 如果是图表/表格/文档截图，逐项列出其中的文字、数据与结构关系；\
-        ③ 其他内容：描述主体、构成要素、风格与氛围。\
-        不要概括、不要遗漏，长度不限，越详细越好。"})];
-    let mut count = 0;
+    let mut urls: Vec<String> = Vec::new();
     if let Some(arr) = images.as_array() {
         for u in arr.iter().take(4) {
             if let Some(url) = u.as_str() {
                 if !url.is_empty() {
-                    blocks.push(json!({"type":"image_url","image_url":{"url":url}}));
-                    count += 1;
+                    urls.push(url.to_string());
                 }
             }
         }
     }
-    if count == 0 {
+    if urls.is_empty() {
         return Err("没有有效图片".into());
     }
-    let msgs = vec![json!({"role":"user","content": Value::Array(blocks)})];
-    call_llm_raw(&cfg, &msgs, 3000, 0.3)
+    let angles: [(&str, &str); 3] = [
+        (
+            "细节外观",
+            "逐项描述画面中所有可见对象的外观细节：发型与发色、脸型与表情神态、服装款式与颜色（写明确颜色如「雾蓝色」）、配饰（耳饰/项链/包袋/眼镜等）、材质质感。只描述真实可见的内容，不要推测、不要遗漏。",
+        ),
+        (
+            "场景与光影",
+            "描述场景环境与光影：背景内容与纵深、光源方向与色温、逆光/侧光/柔光、散景与氛围、地面与出现的道具。只描述真实可见的内容。",
+        ),
+        (
+            "整体风格",
+            "用 3-5 句话概括整体：这是什么类型的图像（人像/产品/插画/截图等）、主体是谁或什么、正在做什么、整体色调与风格关键词（如：秋日暖调、胶片感、治愈系）。",
+        ),
+    ];
+    let mut sections: Vec<String> = Vec::new();
+    for (label, ask) in angles.iter() {
+        let mut blocks = vec![json!({
+            "type": "text",
+            "text": format!("观察这些图片，{}输出纯文本描述，不要客套。", ask)
+        })];
+        for u in &urls {
+            blocks.push(json!({ "type": "image_url", "image_url": { "url": u } }));
+        }
+        let msgs = vec![json!({ "role": "user", "content": Value::Array(blocks) })];
+        if let Ok(t) = call_llm_raw(&cfg, &msgs, 1500, 0.3) {
+            if !t.trim().is_empty() {
+                sections.push(format!("【{}】\n{}", label, t.trim()));
+            }
+        }
+    }
+    if sections.is_empty() {
+        return Err("图片识别失败".into());
+    }
+    // 要点大纲：给单链一份现成的「图片反推」骨架（3-4 个维度，直接可用）
+    let mut blocks2 = vec![json!({
+        "type": "text",
+        "text": "基于你看到的图片，为构建一条「图片反推」递进链输出要点大纲：3-4 个维度（例：人物基调 → 服装造型 → 姿态动作 → 场景氛围），每行格式「维度名：该维度下画面中真实可见的具体特征（40 字内）」。只输出大纲行，不要其他文字。"
+    })];
+    for u in &urls {
+        blocks2.push(json!({ "type": "image_url", "image_url": { "url": u } }));
+    }
+    let msgs2 = vec![json!({ "role": "user", "content": Value::Array(blocks2) })];
+    if let Ok(t) = call_llm_raw(&cfg, &msgs2, 800, 0.3) {
+        if !t.trim().is_empty() {
+            sections.push(format!(
+                "【要点大纲（图片反推骨架，可直接作为递进链的层）】\n{}",
+                t.trim()
+            ));
+        }
+    }
+    Ok(sections.join("\n\n"))
 }
 
 /// 调用 chat/completions，返回首个 choice 的 content 原文。

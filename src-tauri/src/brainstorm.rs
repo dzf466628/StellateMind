@@ -404,16 +404,19 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         if has_images {
             match crate::llm::describe_images(state, &images) {
                 Ok(desc) if !desc.trim().is_empty() => {
+                    // 描述**无条件**进材料：递进链的提示词不吃图，全靠描述；
+                    // 发散树则描述 + 原图双保险（多模态 + 文字各一份）
+                    let entry = json!({
+                        "name": "图片内容（内置模型识别）",
+                        "text": desc.clone()
+                    });
+                    if let Some(arr) = materials.as_array_mut() {
+                        arr.push(entry);
+                    } else {
+                        materials = json!([entry]);
+                    }
                     if used_custom {
-                        let entry = json!({
-                            "name": "图片内容（内置模型识别）",
-                            "text": desc.clone()
-                        });
-                        if let Some(arr) = materials.as_array_mut() {
-                            arr.push(entry);
-                        } else {
-                            materials = json!([entry]);
-                        }
+                        // 自定义供应商多半看不了图：原图撤下，全靠描述
                         images = Value::Null;
                     }
                     image_desc = desc;
@@ -421,8 +424,12 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
                 _ => { /* 识别失败：custom 硬试原图；builtin 原图照常走多模态 */ }
             }
         }
-        // 智能结构选择：auto → 轻量分类（失败兜底发散树，流程不中断）
-        let (structure, single) = if requested == "auto" {
+        // 智能结构选择：auto → 有图片直接走「单链反推」（用户要求：图片类强制单链）；
+        // 纯文本材料才做轻量分类（失败兜底发散树，流程不中断）
+        let (structure, single) = if requested == "auto" && has_images {
+            prog_set(6, "prepare", "AI 判断：图片素材 → 递进链（单链反推）");
+            ("chain".to_string(), true)
+        } else if requested == "auto" {
             prog_set(4, "prepare", "AI 正在判断适合的脑图结构…");
             let mut hint = format!("主题：{topic}\n");
             if !requirement.is_empty() {
@@ -455,7 +462,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         };
         prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
         let messages = if structure == "chain" {
-            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials, single)
+            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials, single, &images)
         } else {
             build_new_topic_messages(&topic, depth, &requirement, diverge_level, &materials, &images)
         };
@@ -469,7 +476,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         };
         prog_set(96, "parse", "正在解析与校验数据…");
         let norm = if structure == "chain" {
-            normalize_chain_tree(&tree, &topic)
+            normalize_chain_tree(&tree, &topic, single)
         } else {
             None
         };
@@ -780,7 +787,7 @@ fn tone_of(lvl: u64) -> &'static str {
     }
 }
 
-fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool) -> Vec<Value> {
+fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool, images: &Value) -> Vec<Value> {
     let tone = tone_of(diverge);
     let has_material = material_block(materials).len() > 0;
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
@@ -847,7 +854,20 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
             }
         }
     );
-    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
+    // 图片直连多模态：描述失败时模型仍能亲眼看图（内容必须贴图的双保险）
+    let mut user_content: Value = json!(user);
+    if let Some(imgs) = images.as_array().filter(|a| !a.is_empty()) {
+        let mut blocks = vec![json!({ "type": "text", "text": user })];
+        for u in imgs.iter().take(4) {
+            if let Some(url) = u.as_str() {
+                if !url.is_empty() {
+                    blocks.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+            }
+        }
+        user_content = Value::Array(blocks);
+    }
+    vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user_content})]
 }
 
 fn build_chain_expand_messages(
@@ -952,9 +972,26 @@ fn build_restructure_messages(
 }
 
 /// 把模型返回的链式结构归一化成 {root:{...}} + layers
-fn normalize_chain_tree(tree: &Value, fallback: &str) -> Option<(Value, Vec<String>)> {
+/// 单链兜底裁剪：模型没守住「每层 1 个节点」时，每层只保留第一个子节点，
+/// 硬裁成一条单线（图片反推模式要求严格单链，分叉即偏离需求）。
+fn prune_to_single_chain(node: &mut Value) {
+    if let Some(children) = node.get_mut("children").and_then(|c| c.as_array_mut()) {
+        if children.len() > 1 {
+            children.truncate(1);
+        }
+        if let Some(first) = children.first_mut() {
+            prune_to_single_chain(first);
+        }
+    }
+}
+
+fn normalize_chain_tree(tree: &Value, fallback: &str, single: bool) -> Option<(Value, Vec<String>)> {
     if let Some(root) = tree.get("root") {
         if root.is_object() {
+            let mut root_val = root.clone();
+            if single {
+                prune_to_single_chain(&mut root_val);
+            }
             let layers: Vec<String> = tree
                 .get("layers")
                 .and_then(|l| l.as_array())
@@ -972,7 +1009,7 @@ fn normalize_chain_tree(tree: &Value, fallback: &str) -> Option<(Value, Vec<Stri
                         .collect()
                 })
                 .unwrap_or_default();
-            return Some((json!({ "root": root }), layers));
+            return Some((json!({ "root": root_val }), layers));
         }
     }
     let arr = tree.get("layers")?.as_array()?;
@@ -1115,7 +1152,7 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
         }
     }
     let messages = if target == "chain" {
-        build_chain_new_messages(&cur, depth, &req, level, &materials, false)
+        build_chain_new_messages(&cur, depth, &req, level, &materials, false, &images)
     } else {
         build_new_topic_messages(&cur, depth, &req, level, &materials, &images)
     };

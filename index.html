@@ -625,6 +625,8 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     color:#8EC7EF;font-size:12px;padding:6px 12px;cursor:pointer;white-space:nowrap}
   .su-attach-btn:hover{background:rgba(96,168,216,.28)}
   .su-attach-tip{font-size:10.5px;color:var(--faint);flex:1;min-width:150px}
+  .su-depth.disabled{opacity:.35;cursor:not-allowed}
+  #suReq:disabled{opacity:.45;cursor:not-allowed}
   body.light .su-attach-btn{color:#185FA5;border-color:#B5D4F4;background:#EEF4FC}
   /* 拖附件：极窄样式 + 拖拽高亮（与主题色联动） */
   .chat-attach-btn{flex:none;width:36px;background:rgba(96,168,216,.14)!important;border:1px solid rgba(96,168,216,.35);
@@ -6952,6 +6954,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       var depths = depthBox.querySelectorAll('.su-depth');
       depths.forEach(function(el){
         el.addEventListener('click', function(){
+          if (el.classList.contains('disabled')) return;   // 有素材时层数锁定
           depths.forEach(function(x){ x.classList.remove('on'); });
           el.classList.add('on');
         });
@@ -7210,7 +7213,20 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     });
   }
   function renderAttachBar(){ renderAttachBarInto($('chatAttachBar'), chatAttachments); }
-  function renderSuAttachBar(){ renderAttachBarInto($('suAttachBar'), suAttachments); }
+  function renderSuAttachBar(){
+    renderAttachBarInto($('suAttachBar'), suAttachments);
+    updateSuLayerLock();
+  }
+  // 有素材时锁定「层数」（suDepths）与「分层要求」：层数由 AI 根据素材内容自动决定。
+  // 注意 suStruct 是「结构」选择（智能/递进链/发散树），保持可选不锁
+  function updateSuLayerLock(){
+    var locked = suAttachments.length > 0;
+    Array.prototype.forEach.call(document.querySelectorAll('#suDepths .su-depth'), function(x){
+      x.classList.toggle('disabled', locked);
+    });
+    var req = $('suReq');
+    if(req) req.disabled = locked;
+  }
 
   function fileExt(name){
     var i = String(name).lastIndexOf('.');
@@ -7291,10 +7307,16 @@ body.light .genwait{background:rgba(243,245,250,.92)}
 
   function addAttachment(a, pool){
     var p = pool || chatAttachments;
+    var isSu = p === suAttachments;
+    // 新建面板的素材最多一份：新上传的自动替换旧的
+    if(isSu && p.length >= 1){
+      p.length = 0;
+      toast('已替换为新的素材：层数与分层将由 AI 根据素材自动决定', 2800);
+    }
     if(a.kind === 'image' && p.filter(function(x){ return x.kind === 'image'; }).length >= ATTACH_IMAGE_MAX){
       toast('图片最多 ' + ATTACH_IMAGE_MAX + ' 张', 2200); return false;
     }
-    if(p.length >= 10){ toast('附件最多 10 个', 2200); return false; }
+    if(!isSu && p.length >= 10){ toast('附件最多 10 个', 2200); return false; }
     p.push(a);
     renderAttachBar();
     renderSuAttachBar();
@@ -8125,6 +8147,13 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       e.stopPropagation();
       track('打开设置');
       $('setWrap').classList.add('on');
+      // 版本号以本地服务返回为准，每次打开设置都刷新（设置页脚 + 关于页）
+      api('api/health').then(function(h){
+        if(h && h.version){
+          var sv = $('setVer'); if(sv) sv.textContent = 'v' + h.version;
+          var av = $('aboutVer'); if(av) av.textContent = 'v' + h.version;
+        }
+      }).catch(function(){});
     });
     $('setClose').addEventListener('click', function(){ $('setWrap').classList.remove('on'); });
     // ---------- MCP 设置 ----------
