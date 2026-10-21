@@ -993,8 +993,9 @@ fn route(
             "/api/chat" => {
                 if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
-                    // materials（提取后的文本材料）随队列走；图片不入队（外部 AI 模式前端已剔除）
-                    return enqueue(state, "chat", &payload, &["message", "history", "topic", "materials"], None);
+                    // materials / images（内置模式忙时入队）随队列走，兜底消费时图片仍能进模型；
+                    // external 模式前端已剔除图片，不会把 base64 塞进队列
+                    return enqueue(state, "chat", &payload, &["message", "history", "topic", "materials", "images"], None);
                 }
                 let mut shadow = json!({ "type": "chat" });
                 if let Some(v) = payload.get("message") {

@@ -168,6 +168,24 @@
   .tm-meta{font-size:10.5px;color:var(--faint);white-space:nowrap;flex:none}
   .agent-status.clickable{cursor:pointer}
   .agent-status.clickable:hover{border-color:var(--accent);color:var(--text)}
+  /* ---------- 空看板引导：快速选生成模式 ---------- */
+  #emptyGuide{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:8;pointer-events:none}
+  .eg-card{pointer-events:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:22px 26px;text-align:center;box-shadow:0 18px 50px rgba(0,0,0,.5);max-width:min(430px,88vw);
+    backdrop-filter:blur(12px)}
+  .eg-title{font-size:16px;font-weight:700;color:var(--text);margin-bottom:5px}
+  .eg-sub{font-size:11.5px;color:var(--muted);margin-bottom:14px}
+  .eg-modes{display:flex;gap:8px;justify-content:center;margin-bottom:15px}
+  .eg-opt{flex:1;cursor:pointer;border:1px solid var(--line);border-radius:10px;padding:9px 6px;
+    font-size:12.5px;font-weight:600;color:var(--text);background:rgba(96,168,216,.06);transition:border-color .15s}
+  .eg-opt span{display:block;font-size:10.5px;font-weight:400;color:var(--faint);margin-top:3px}
+  .eg-opt:hover{border-color:var(--accent)}
+  .eg-opt.on{border-color:var(--accent);background:rgba(96,168,216,.16)}
+  .eg-go{width:100%;background:linear-gradient(135deg,#4898D8,#5CC8F0);border:none;border-radius:9px;
+    color:#fff;font-size:13.5px;font-weight:700;padding:10px 0;cursor:pointer}
+  .eg-go:hover{filter:brightness(1.08)}
+  .eg-tip{font-size:10.5px;color:var(--faint);margin-top:9px}
+  body.light .eg-card{box-shadow:0 14px 40px rgba(20,24,60,.18)}
   /* ---------- 极窄滚动条：颜色跟随当前主题的强调色 ---------- */
   *{scrollbar-width:thin;scrollbar-color:var(--accent) transparent}
   ::-webkit-scrollbar{width:6px;height:6px}
@@ -434,6 +452,20 @@
 <canvas id="gl"></canvas>
 <div id="labels"></div>
 <div id="mindmap"><svg id="mmSvg" xmlns="http://www.w3.org/2000/svg"></svg><div id="mmNav"><canvas width="352" height="248"></canvas></div><div class="mmactions"><button class="mmfit" id="mmFitBtn" title="自动缩放到适合窗口">⤢ 适应窗口</button><button class="mmfit" id="mmTidyBtn" title="清除手动摆放，恢复自动排列">⇅ 整理</button></div></div>
+<!-- 空看板引导：一进来就能快速选生成模式，不用先开新建面板 -->
+<div id="emptyGuide" style="display:none">
+  <div class="eg-card">
+    <div class="eg-title">创建你的第一个脑图</div>
+    <div class="eg-sub">先选好生成模式，AI 会按它来组织结构（可随时再改）</div>
+    <div class="eg-modes" id="egModes">
+      <div class="eg-opt on" data-s="auto">✦ 智能<span>AI 自动判断</span></div>
+      <div class="eg-opt" data-s="chain">⛓ 递进链<span>层层深入一条线</span></div>
+      <div class="eg-opt" data-s="tree">🌳 发散树<span>多方向铺开</span></div>
+    </div>
+    <button class="eg-go" id="egGo">＋ 新建主题</button>
+    <div class="eg-tip">也可以稍后从顶部「新建主题」进入，模式会保持你选的</div>
+  </div>
+</div>
 
 <header class="topbar">
   <div class="toprow">
@@ -587,11 +619,19 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   .bubble.ai{align-self:flex-start;background:#1B1E30;border:1px solid rgba(96,168,216,.22);color:#D8D4F0;border-bottom-left-radius:4px}
   .bubble.ai .cnum{display:block;margin-top:5px;font-size:11px;color:#F0ABFC}
   .chat-inputrow{display:flex;gap:7px;padding:10px 12px;border-top:1px solid rgba(96,168,216,.18)}
+  /* 新建面板的素材控件 */
+  .su-attachrow{display:flex;align-items:center;gap:9px;margin:2px 0 8px;flex-wrap:wrap}
+  .su-attach-btn{background:rgba(96,168,216,.14);border:1px solid rgba(96,168,216,.4);border-radius:8px;
+    color:#8EC7EF;font-size:12px;padding:6px 12px;cursor:pointer;white-space:nowrap}
+  .su-attach-btn:hover{background:rgba(96,168,216,.28)}
+  .su-attach-tip{font-size:10.5px;color:var(--faint);flex:1;min-width:150px}
+  body.light .su-attach-btn{color:#185FA5;border-color:#B5D4F4;background:#EEF4FC}
   /* 拖附件：极窄样式 + 拖拽高亮（与主题色联动） */
   .chat-attach-btn{flex:none;width:36px;background:rgba(96,168,216,.14)!important;border:1px solid rgba(96,168,216,.35);
     color:#8EC7EF!important;font-size:16px;font-weight:400;padding:0!important}
   .chat-attach-btn:hover{background:rgba(96,168,216,.28)!important}
   .chatpanel.dragging{outline:2px dashed var(--accent);outline-offset:-4px}
+  #setupWrap.dragging .setupcard{outline:2px dashed var(--accent);outline-offset:-6px}
   .chat-attachbar{display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px 0}
   .chat-attach{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#D8D4F0;
     background:rgba(96,168,216,.12);border:1px solid rgba(96,168,216,.3);border-radius:7px;padding:4px 8px;max-width:230px}
@@ -1256,6 +1296,14 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     <div class="su-hint" id="suStructHint">AI 根据材料和主题自动判断：递进链 / 发散树（人物照片自动生成单链）</div>
     <label class="su-label">分层要求（可选，逐层落实）</label>
     <textarea id="suReq" rows="3" placeholder="例如：①基调 ②人设 ③场景 ④神态（指定层级顺序；也可写每层要求）"></textarea>
+    <label class="su-label">参考素材（可选）</label>
+    <div class="su-attachrow">
+      <button type="button" class="su-attach-btn" id="suAttachBtn">＋ 添加素材</button>
+      <span class="su-attach-tip">拖入或点击添加：图片 / 表格 / Word / 文本，AI 会分析素材内容来生成（也可直接拖进本窗口）</span>
+    </div>
+    <div class="chat-attachbar" id="suAttachBar" style="display:none"></div>
+    <input type="file" id="suFileInput" multiple style="display:none"
+      accept=".png,.jpg,.jpeg,.webp,.gif,.txt,.md,.markdown,.json,.csv,.tsv,.log,.xlsx,.xls,.docx,.xml,.html,.htm,.py,.js,.ts,.java,.c,.cpp,.rs,.go,.sql,.yml,.yaml">
     <label class="su-label">思维发散度：<span id="suDivergeTxt">平衡</span></label>
     <input type="range" id="suDiverge" min="0" max="100" step="1" value="50">
     <div class="su-actions">
@@ -5843,6 +5891,40 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     if(e.key === 'Escape') closeEdit();
   });
 
+  // ---------- 空看板引导：快速切换生成模式（存 localStorage，新建面板 / 聊天新建跟随） ----------
+  function defaultStruct(){
+    try{ return localStorage.getItem('sm_default_struct') || 'auto'; }catch(e){ return 'auto'; }
+  }
+  function setDefaultStruct(s){
+    try{ localStorage.setItem('sm_default_struct', s); }catch(e){}
+  }
+  function renderEmptyGuide(g){
+    var host = $('emptyGuide');
+    if(!host) return;
+    var empty = !(g && g.nodes && g.nodes.length);
+    host.style.display = empty ? 'flex' : 'none';
+    if(!empty) return;
+    var cur = defaultStruct();
+    Array.prototype.forEach.call(host.querySelectorAll('.eg-opt'), function(el){
+      el.classList.toggle('on', el.getAttribute('data-s') === cur);
+    });
+  }
+  (function bindEmptyGuide(){
+    var host = $('emptyGuide');
+    if(!host) return;
+    Array.prototype.forEach.call(host.querySelectorAll('.eg-opt'), function(el){
+      el.addEventListener('click', function(){
+        setDefaultStruct(el.getAttribute('data-s'));
+        Array.prototype.forEach.call(host.querySelectorAll('.eg-opt'), function(x){
+          x.classList.toggle('on', x === el);
+        });
+        var label = el.textContent.replace(/^[^A-Za-z\u4e00-\u9fa5]*/, '').trim();
+        toast('生成模式已切换：' + label, 1800);
+      });
+    });
+    $('egGo').addEventListener('click', function(){ suOpen(); });
+  })();
+
   (function bindSlider(){
     var range = $('divergeRange');
     if(!range) return;
@@ -5856,6 +5938,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function pull(){
     api('/api/graph').then(function(p){
       if(!p.ok){ $('topicMeta').textContent = '等待数据文件…'; return; }
+      renderEmptyGuide(p.graph);
       if(p.mtime !== state.mtime){
         state.mtime = p.mtime;
         state.graph = p.graph;
@@ -6899,9 +6982,13 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         el.addEventListener('click', function(){
           structs.forEach(function(x){ x.classList.remove('on'); });
           el.classList.add('on');
+          setDefaultStruct(el.getAttribute('data-s'));
           applyStructHint();
         });
       });
+      // 打开面板时跟随空看板引导里选的模式（默认智能）
+      var savedStruct = defaultStruct();
+      structs.forEach(function(x){ x.classList.toggle('on', x.getAttribute('data-s') === savedStruct); });
       applyStructHint();
     }
     var sd = $('suDiverge'), sdt = $('suDivergeTxt');
@@ -6911,10 +6998,47 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     });
     $('suGo').addEventListener('click', suSubmit);
     $('suTopic').addEventListener('keydown', function(e){ if(e.key === 'Enter') suSubmit(); });
+    // 素材添加：点按钮 / 拖进面板都行
+    $('suAttachBtn').addEventListener('click', function(){ $('suFileInput').click(); });
+    $('suFileInput').addEventListener('change', function(){
+      var self = this;
+      Array.prototype.forEach.call(this.files, function(f){ processFile(f, suAttachments); });
+      self.value = '';
+    });
+    var suP = $('setupWrap');
+    if(suP){
+      ['dragover','dragenter'].forEach(function(ev){
+        suP.addEventListener(ev, function(e){ e.preventDefault(); e.stopPropagation(); suP.classList.add('dragging'); });
+      });
+      ['dragleave','dragend'].forEach(function(ev){
+        suP.addEventListener(ev, function(e){ e.preventDefault(); suP.classList.remove('dragging'); });
+      });
+      suP.addEventListener('drop', function(e){
+        e.preventDefault(); e.stopPropagation();
+        suP.classList.remove('dragging');
+        var files = (e.dataTransfer && e.dataTransfer.files) || [];
+        Array.prototype.forEach.call(files, function(f){ processFile(f, suAttachments); });
+      });
+    }
   }
   function suSubmit(opts){
     var skipQueueCheck = !!(opts && opts.skipQueueCheck);
     var topic = $('suTopic').value.trim();
+    // 素材：解析中提示等待；解析完的转成 materials / images
+    if(suAttachments.some(function(a){ return a.loading; })){
+      $('suStatus').textContent = '素材还在解析，稍等一下…';
+      return;
+    }
+    var atts = suAttachments.slice();
+    var materials = atts.filter(function(a){ return a.kind === 'text'; })
+      .map(function(a){ return { name: a.name, text: a.text || '' }; })
+      .filter(function(m){ return m.text.trim(); });
+    var images = atts.filter(function(a){ return a.kind === 'image'; }).map(function(a){ return a.dataUrl; });
+    // 没写主题但有素材：用素材文件名当主题
+    if(!topic && atts.length){
+      topic = atts[0].name.replace(/\.[a-z0-9]+$/i, '').slice(0, 20);
+      $('suTopic').value = topic;
+    }
     if(!topic){ $('suStatus').textContent = '请先填写主题'; return; }
     // 队列里还有未完成任务时先问：清空并新建，还是等待
     if(!skipQueueCheck && queueHasPending()){
@@ -6935,16 +7059,21 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     $('suStatus').textContent = '';
     suClose();
     gwOpen(false, depth);
+    var bodyObj = { mode:'new', topic:topic, depth:depth, structure:structure, requirement:req, divergeLevel:level };
+    if(materials.length) bodyObj.materials = materials;
+    if(images.length) bodyObj.images = images;
     api('api/generate', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ mode:'new', topic:topic, depth:depth, structure:structure, requirement:req, divergeLevel:level })
+      body: JSON.stringify(bodyObj)
     }).then(function(p){
       // 外部 AI 值守中：新建主题交给它生成，界面提示等待后回到看板
       if(p && p.queued){
         $('suStatus').textContent = '';
         $('suTopic').value = '';
         $('suReq').value = '';
+        suAttachments = [];
+        renderSuAttachBar();
         // 外部 AI 在别处生成，过场动画照常放，等到主题真的切过去再收尾
         gwOpenQueued(depth, '已加入任务队列，正在生成「' + topic + '」…');
         gwWaitExternal(function(){
@@ -6962,6 +7091,8 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       $('suStatus').textContent = '';
       $('suTopic').value = '';
       $('suReq').value = '';
+      suAttachments = [];
+      renderSuAttachBar();
       state.mtime = 0;
       state.focusedId = null;
       divergeReady = false;
@@ -7053,16 +7184,16 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   // 图片走 base64（agnes-3.0-flash 已实测支持）；xlsx/docx 在前端解析成文本；
   // 材料作为独立消息进对话，不受 500 字输入框限制
   var chatAttachments = [];
+  var suAttachments = [];
   var ATTACH_TEXT_LIMIT = 120000;   // 单文件文本上限（字符）
   var ATTACH_IMAGE_MAX = 4;
 
-  function renderAttachBar(){
-    var bar = $('chatAttachBar');
+  function renderAttachBarInto(bar, pool){
     if(!bar) return;
-    if(!chatAttachments.length){ bar.style.display = 'none'; bar.innerHTML = ''; return; }
+    if(!pool.length){ bar.style.display = 'none'; bar.innerHTML = ''; return; }
     bar.style.display = 'flex';
     bar.innerHTML = '';
-    chatAttachments.forEach(function(a, i){
+    pool.forEach(function(a, i){
       var d = document.createElement('span');
       d.className = 'chat-attach' + (a.loading ? ' loading' : '');
       var dot = document.createElement('span');
@@ -7071,22 +7202,19 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       var x = document.createElement('span');
       x.className = 'ax'; x.textContent = '✕';
       x.addEventListener('click', function(){
-        chatAttachments.splice(chatAttachments.indexOf(a), 1);
-        renderAttachBar();
+        pool.splice(pool.indexOf(a), 1);
+        renderAttachBarInto(bar, pool);
       });
       d.appendChild(dot); d.appendChild(x);
       bar.appendChild(d);
     });
   }
+  function renderAttachBar(){ renderAttachBarInto($('chatAttachBar'), chatAttachments); }
+  function renderSuAttachBar(){ renderAttachBarInto($('suAttachBar'), suAttachments); }
 
   function fileExt(name){
     var i = String(name).lastIndexOf('.');
     return i < 0 ? '' : name.slice(i + 1).toLowerCase();
-  }
-
-  function removeAttachment(a){
-    chatAttachments = chatAttachments.filter(function(x){ return x !== a; });
-    renderAttachBar();
   }
 
   function compressImage(file, done){
@@ -7153,66 +7281,80 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     fr.readAsArrayBuffer(file);
   }
 
-  function addAttachment(a){
-    if(a.kind === 'image' && chatAttachments.filter(function(x){ return x.kind === 'image'; }).length >= ATTACH_IMAGE_MAX){
-      toast('图片最多 ' + ATTACH_IMAGE_MAX + ' 张', 2200); return;
-    }
-    if(chatAttachments.length >= 10){ toast('附件最多 10 个', 2200); return; }
-    chatAttachments.push(a);
+  function removeAttachment(a, pool){
+    var p = pool || chatAttachments;
+    var idx = p.indexOf(a);
+    if(idx >= 0) p.splice(idx, 1);
     renderAttachBar();
+    renderSuAttachBar();
   }
 
-  function processFile(file){
+  function addAttachment(a, pool){
+    var p = pool || chatAttachments;
+    if(a.kind === 'image' && p.filter(function(x){ return x.kind === 'image'; }).length >= ATTACH_IMAGE_MAX){
+      toast('图片最多 ' + ATTACH_IMAGE_MAX + ' 张', 2200); return false;
+    }
+    if(p.length >= 10){ toast('附件最多 10 个', 2200); return false; }
+    p.push(a);
+    renderAttachBar();
+    renderSuAttachBar();
+    return true;
+  }
+
+  function processFile(file, pool){
     if(!file) return;
+    var target = pool || chatAttachments;
+    var isSu = target === suAttachments;
+    var refresh = function(){ renderAttachBar(); renderSuAttachBar(); };
     var ext = fileExt(file.name);
     var imageExts = ['png','jpg','jpeg','webp','gif'];
     var textExts = ['txt','md','markdown','json','csv','tsv','log','xml','html','htm','py','js','ts','java','c','cpp','rs','go','sql','yml','yaml'];
     if(imageExts.indexOf(ext) >= 0){
       if(file.size > 15 * 1024 * 1024){ toast('图片超过 15MB：' + file.name, 2600); return; }
       var a = { name: file.name, kind: 'image', loading: true };
-      addAttachment(a);
+      if(!addAttachment(a, target)) return;
       compressImage(file, function(dataUrl){
         a.loading = false;
-        if(!dataUrl){ toast('图片读取失败：' + file.name, 2600); removeAttachment(a); return; }
+        if(!dataUrl){ toast('图片读取失败：' + file.name, 2600); removeAttachment(a, target); return; }
         a.dataUrl = dataUrl;
-        renderAttachBar();
+        refresh();
       });
       return;
     }
     if(ext === 'xlsx' || ext === 'xls'){
       var ax = { name: file.name, kind: 'text', loading: true };
-      addAttachment(ax);
+      if(!addAttachment(ax, target)) return;
       xlsxToText(file, function(text){
         ax.loading = false;
-        if(text == null){ toast('表格解析失败：' + file.name, 2600); removeAttachment(ax); }
+        if(text == null){ toast('表格解析失败：' + file.name, 2600); removeAttachment(ax, target); }
         else { ax.text = text.slice(0, ATTACH_TEXT_LIMIT); }
-        renderAttachBar();
+        refresh();
       });
       return;
     }
     if(ext === 'docx'){
       var ad = { name: file.name, kind: 'text', loading: true };
-      addAttachment(ad);
+      if(!addAttachment(ad, target)) return;
       docxToText(file, function(text){
         ad.loading = false;
-        if(text == null){ toast('Word 解析失败：' + file.name + '（.doc 老格式请先转存为 .docx）', 3600); removeAttachment(ad); }
+        if(text == null){ toast('Word 解析失败：' + file.name + '（.doc 老格式请先转存为 .docx）', 3600); removeAttachment(ad, target); }
         else { ad.text = text.slice(0, ATTACH_TEXT_LIMIT); }
-        renderAttachBar();
+        refresh();
       });
       return;
     }
     if(textExts.indexOf(ext) >= 0 || (file.type && file.type.indexOf('text/') === 0)){
       if(file.size > 20 * 1024 * 1024){ toast('文件超过 20MB：' + file.name, 2600); return; }
       var at = { name: file.name, kind: 'text', loading: true };
-      addAttachment(at);
+      if(!addAttachment(at, target)) return;
       file.text().then(function(t){
         at.loading = false;
         at.text = t.length > ATTACH_TEXT_LIMIT ? t.slice(0, ATTACH_TEXT_LIMIT) + '\n（内容过长，已截断）' : t;
-        renderAttachBar();
+        refresh();
       }).catch(function(){
         at.loading = false;
         toast('文件读取失败：' + file.name, 2600);
-        removeAttachment(at);
+        removeAttachment(at, target);
       });
       return;
     }
@@ -7308,7 +7450,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     api('api/generate', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
-        mode:'new', topic:topic, depth:depth, structure:'auto',
+        mode:'new', topic:topic, depth:depth, structure: defaultStruct(),
         requirement:'从提供的参考材料中提炼真实要点，不要凭空发散',
         divergeLevel: Number(($('suDiverge') || {}).value) || 50,
         materials: materials, images: images
@@ -7371,6 +7513,14 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       document.addEventListener(ev, function(e){ e.preventDefault(); });
     });
     $('chatAttach').addEventListener('click', function(){ $('chatFileInput').click(); });
+    // 快捷指令：输入框里打「+图」「+文件」「+附件」直接打开文件选择
+    $('chatInput').addEventListener('input', function(){
+      var v = this.value.trim();
+      if(v === '+' || v === '+图' || v === '+图片' || v === '+文件' || v === '+附件'){
+        this.value = '';
+        $('chatFileInput').click();
+      }
+    });
     $('chatFileInput').addEventListener('change', function(){
       Array.prototype.forEach.call(this.files, processFile);
       this.value = '';
