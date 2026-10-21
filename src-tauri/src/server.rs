@@ -880,8 +880,20 @@ fn route(
                 if id.is_empty() {
                     return Err((400, "id 必填".into()));
                 }
+                // 展开任务删除后，对应节点的流光要立即停：先把 nodeId 读出来
+                let node_id = read_jsonl(&state.queue_path(), Some(100))
+                    .into_iter()
+                    .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
+                    .and_then(|v| {
+                        v.get("nodeId").and_then(|x| x.as_str()).map(String::from)
+                    })
+                    .unwrap_or_default();
                 let _guard = state.write_lock.lock().unwrap();
                 let removed = queue_remove(state, id);
+                drop(_guard);
+                if removed && !node_id.is_empty() {
+                    crate::store::clear_node_pending(state, &node_id);
+                }
                 return Ok(json!({
                     "ok": true,
                     "removed": removed,

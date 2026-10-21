@@ -5162,6 +5162,18 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   function onStructChipClick(){
     var g = state.graph;
     if(!g || !g.nodes || !g.nodes.length){ toast('先创建/生成一个主题，才能切换结构', 2400); return; }
+    // 队列里还有未完成任务时先问：清空并立即切换，还是等待
+    if(queueHasPending()){
+      askConfirm('任务队列中还有未完成的任务', '清空未开始的任务并立即切换结构，还是先等待队列跑完？', '清空并切换', function(){
+        clearQueuedTasks(function(){ onStructChipGo(); });
+      });
+      return;
+    }
+    onStructChipGo();
+  }
+  function onStructChipGo(){
+    var g = state.graph;
+    if(!g || !g.nodes || !g.nodes.length) return;
     var cur = g.structure === 'chain' ? 'chain' : 'tree';
     var target = cur === 'chain' ? 'tree' : 'chain';
     var tName = target === 'chain' ? '递进链' : '发散树';
@@ -5961,6 +5973,26 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       });
     }).catch(function(){ host.textContent = '读取待办失败'; });
   }
+  // 队列里是否还有未完成的任务（含已停止的）
+  function queueHasPending(){
+    return !!(lastAgent && lastAgent.queueLength > 0);
+  }
+  // 清空队列里所有未开始的任务（正在执行的不动），完成后回调
+  function clearQueuedTasks(done){
+    api('api/queue/tasks').then(function(r){
+      var list = ((r && r.tasks) || []).filter(function(t){ return !t.running; });
+      if(!list.length){ if(done) done(); return; }
+      var left = list.length;
+      list.forEach(function(t){
+        api('api/queue/remove', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ id: t.id })
+        }).catch(function(){}).then(function(){
+          if(--left === 0){ cbLoadTasks(); if(done) done(); }
+        });
+      });
+    }).catch(function(){ if(done) done(); });
+  }
   // 待办排序：把未开始的任务在队列里上移 / 下移一位
   function cbMoveTask(id, dir, btn){
     if(btn) btn.disabled = true;
@@ -5991,6 +6023,11 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       // 内置 / 自定义：队列没有消费者，用当前模型配置重新提交这一条
       var req = resubmitPayload(t);
       if(!req){ toast('这类任务无法自动继续，请重新发起', 2800); cbLoadTasks(); return; }
+      // 展开任务重新提交前先把流光挂回节点上，动画跟着任务走
+      if(req.body.mode === 'expand' && req.body.nodeId){
+        var nd = findNode(req.body.nodeId);
+        if(nd){ nd.pending = true; setNodePending(req.body.nodeId, true); buildScene(); }
+      }
       api(req.path, {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify(req.body)
@@ -6852,9 +6889,17 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     $('suGo').addEventListener('click', suSubmit);
     $('suTopic').addEventListener('keydown', function(e){ if(e.key === 'Enter') suSubmit(); });
   }
-  function suSubmit(){
+  function suSubmit(opts){
+    var skipQueueCheck = !!(opts && opts.skipQueueCheck);
     var topic = $('suTopic').value.trim();
     if(!topic){ $('suStatus').textContent = '请先填写主题'; return; }
+    // 队列里还有未完成任务时先问：清空并新建，还是等待
+    if(!skipQueueCheck && queueHasPending()){
+      askConfirm('任务队列中还有未完成的任务', '清空未开始的任务并立即新建，还是先等待队列跑完？', '清空并新建', function(){
+        clearQueuedTasks(function(){ suSubmit({ skipQueueCheck: true }); });
+      });
+      return;
+    }
     var on = document.querySelector('.su-depth.on');
     var depth = Number(on ? on.getAttribute('data-d') : 3) || 3;
     var req = $('suReq').value.trim();

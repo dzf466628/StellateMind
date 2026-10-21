@@ -1220,6 +1220,40 @@ pub fn clear_stale_pending(state: &AppState, force: bool) -> usize {
     cleared
 }
 
+/// 清掉某个节点的 pending 标记（删除排队中的展开任务时调用）。
+///
+/// 队列里的任务删了，对应节点上的流光动画必须立即停——否则标记要等
+/// 清理线程按 TTL 扫掉，用户会看到「任务删了动画还在转」。
+pub fn clear_node_pending(state: &AppState, node_id: &str) -> bool {
+    if node_id.is_empty() {
+        return false;
+    }
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let gp = state.current_graph_path();
+    let Some((_, mut graph)) = read_json_file(&gp) else {
+        return false;
+    };
+    let Some(arr) = graph.get_mut("nodes").and_then(|n| n.as_array_mut()) else {
+        return false;
+    };
+    let mut touched = false;
+    for n in arr.iter_mut() {
+        if n.get("id").and_then(|x| x.as_str()) == Some(node_id) && node_is_pending(n) {
+            if let Some(o) = n.as_object_mut() {
+                o.remove("pending");
+                o.remove("pendingAt");
+            }
+            touched = true;
+            break;
+        }
+    }
+    if touched {
+        graph["updatedAt"] = json!(now_iso());
+        let _ = write_json_atomic(&gp, &graph);
+    }
+    touched
+}
+
 // ---------- 图操作 ----------
 
 /// serve.js patchGraphNode 的移植：create 显式新建、404/400/409 语义一致
