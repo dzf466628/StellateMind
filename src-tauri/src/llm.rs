@@ -556,7 +556,11 @@ pub fn classify_structure(cfg: &LlmConfig, hint: &str) -> Result<(String, bool, 
 pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
     let cfg = load_config(&state.data_dir)
         .ok_or_else(|| "内置模型未配置，无法识别图片".to_string())?;
-    let mut blocks = vec![json!({"type":"text","text":"请逐张详细描述这些图片的内容：其中的文字、数据、图表结构、布局和关键要点，尽量完整准确，供后续整理成思维导图使用。只输出描述文本，不要客套。"})];
+    let mut blocks = vec![json!({"type":"text","text":"请仔细观察这些图片，输出**非常详细**的文字描述，供后续整理成思维导图。要求：\
+        ① 如果是人物/角色照片或设定图，必须逐个维度完整描述——人物类型与基调、发型与发色、脸型与表情神态、服装款式与颜色、配饰细节、姿态动作、背景环境、整体配色与光影氛围；颜色写明确颜色（如「雾蓝色」不要写「蓝色」），款式写具体款式；\
+        ② 如果是图表/表格/文档截图，逐项列出其中的文字、数据与结构关系；\
+        ③ 其他内容：描述主体、构成要素、风格与氛围。\
+        不要概括、不要遗漏，长度不限，越详细越好。"})];
     let mut count = 0;
     if let Some(arr) = images.as_array() {
         for u in arr.iter().take(4) {
@@ -572,7 +576,7 @@ pub fn describe_images(state: &AppState, images: &Value) -> Result<String, Strin
         return Err("没有有效图片".into());
     }
     let msgs = vec![json!({"role":"user","content": Value::Array(blocks)})];
-    call_llm_raw(&cfg, &msgs, 2000, 0.3)
+    call_llm_raw(&cfg, &msgs, 3000, 0.3)
 }
 
 /// 调用 chat/completions，返回首个 choice 的 content 原文。

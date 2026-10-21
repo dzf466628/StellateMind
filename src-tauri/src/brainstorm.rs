@@ -106,7 +106,9 @@ fn build_new_topic_messages(
     let sys = "你是一个头脑风暴引擎。严格只输出一个 JSON 对象，不要输出任何解释文字或 Markdown 代码块之外的内容。\
         JSON 结构：{\"label\":\"根节点名\",\"detail\":\"根节点一句话说明\",\"children\":[{\"label\":\"...\",\"detail\":\"...\",\"children\":[...]}]}\
         要求：label 简短（4-12 字）；detail 是一句 15-40 字的说明；不要重复方向；不要输出注释。\
-        如果提供了【参考材料】，必须从材料中提炼真实的要点作为分支，不要凭空发散。";
+        如果提供了【参考材料】，这是最高优先级规则：必须且只能使用材料中出现的要点构建分支，\
+        材料的每个主要部分都应体现在分支里；分支 label 可以概括，但 detail 必须引用材料的具体内容；\
+        材料里没有的方向一律不要添加，宁可分支少也不许凭空发散。";
     let mat = material_block(materials);
     let user = format!(
         "主题：{topic}\n树深度：{depth} 层（含根节点）。{}\n发散风格：{}（发散度 {diverge_level}/100）\n{}{}只输出 JSON。",
@@ -457,7 +459,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         } else {
             build_new_topic_messages(&topic, depth, &requirement, diverge_level, &materials, &images)
         };
-        let max_tokens = if depth >= 4 { 20000 } else { 9000 };
+        let max_tokens = if depth >= 4 || single { 20000 } else { 9000 };
         let tree = match call_llm_json(&cfg, messages, max_tokens, 0.4 + (diverge_level as f64 / 100.0) * 0.6, &state.data_dir) {
             Ok(v) => v,
             Err(e) => {
@@ -780,16 +782,31 @@ fn tone_of(lvl: u64) -> &'static str {
 
 fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool) -> Vec<Value> {
     let tone = tone_of(diverge);
+    let has_material = material_block(materials).len() > 0;
+    // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
+    let rule3 = if single {
+        "3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字）；detail 是 **40-90 字的详细描述**——颜色写明确颜色、款式写具体款式、质感与位置都要交代清，且必须能在材料或图片描述中找到依据；"
+    } else {
+        "3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字，尽量具体、有画面感）；detail 是一句 15-40 字的说明，写清该层的具体内容；"
+    };
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
     let rule4 = if single {
-        "4) 这是一条【单一链】：每个节点下只给 1 个选项，选项必须来自材料或照片中真实可见的特征，层层向细节具体化；禁止发散、禁止编造材料里没有的内容；叶子节点的 detail 是从根到叶完整串联的最终描述；"
+        "4) 这是一条【单一链】：每个节点下只给 1 个选项，选项必须来自材料或图片描述中真实可见的特征，禁止发散、禁止编造材料里没有的内容；"
     } else {
         "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；"
     };
     let rule5 = if single {
-        "5) 层层收束：越往下越具体、越聚焦；整条链建议 4-7 层（含根），每层只有 1 个节点；"
+        "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根），每层只有 1 个节点；最后一个叶子节点的 detail 是从根到叶完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
     } else {
         "5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；"
+    };
+    // 材料在场时「按材料生成」是最高优先级规则，压过一切发散倾向
+    let mat_rule = if has_material && single {
+        "\n**最高优先级规则：所有 label 与 detail 都必须取材于下方【参考材料】中明确出现的内容（尤其是图片描述里的特征），材料里没有的方向一个都不许出现。宁可少一层，也不许编造。**"
+    } else if has_material {
+        "\n**注意：分支必须取材于下方【参考材料】中明确出现的内容，材料里没有的方向不要凭空添加。**"
+    } else {
+        ""
     };
     let sys = "你是一个「线性递进」头脑风暴引擎：围绕主题沿一条思路层层深入，每一层只聚焦一个维度，下一层必须站在上一层确定的语境里继续具体化——像一步步写出一段完整描述，而不是把维度平铺成并列分类。\
 严格只输出一个 JSON 对象，不要输出任何解释文字或代码块之外的内容。\
@@ -797,14 +814,17 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
 生成规则：\
 1) 整棵树共用同一条层级序列（layers），层名按排序原则拟定；用户指定了顺序就必须照用；\
 2) 层级排序原则：按「选择空间从小到大、对后续的约束从强到弱」——选项少、决定快、会约束后面内容的维度放最前（如 类型/基调/风格），可能性多、需要大量展开思考的维度放后面（如 剧情/细节/画面）；先收窄、后深入；\
-3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字，尽量具体、有画面感）；detail 是一句 15-40 字的说明，写清该层的具体内容；\
-".to_string() + rule4 + rule5 +
-"6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。";
+".to_string() + rule3 + rule4 + rule5 +
+"6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。" + mat_rule;
+    let depth_line = if single {
+        "层数由特征维度决定（建议 4-7 层，含根），写进 JSON 的 layers 字段".to_string()
+    } else {
+        format!("共 {depth} 层（沿层级序列从第 1 个维度递进到第 {depth} 个维度）")
+    };
     let user = format!(
-        "主题：{}\n共 {} 层（沿层级序列从第 1 个维度递进到第 {} 个维度）\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}{}现在只输出 JSON。",
+        "主题：{}\n{}\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}{}现在只输出 JSON。",
         topic,
-        depth,
-        depth,
+        depth_line,
         if requirement.is_empty() {
             "由你按排序原则拟定，并写进 JSON 的 layers 字段"
         } else {

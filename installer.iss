@@ -1,7 +1,7 @@
 ﻿; StellateMind 传统 Windows 安装向导（与 SpriteSheetTool 同样使用 Inno Setup 6 + 简体中文）
 ; 版本号由发版脚本注入：ISCC /DMyAppVersion=x.y.z installer.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.11"
+  #define MyAppVersion "1.1.12"
 #endif
 #define MyAppName "StellateMind"
 #define MyAppPublisher "StellateMind"

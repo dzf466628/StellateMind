@@ -1,6 +1,6 @@
 [package]
 name = "stellate-mind"
-version = "1.1.11"
+version = "1.1.12"
 description = "StellateMind — 3D 神经球 / 2D 思维导图头脑风暴看板（桌面版）"
 authors = ["StellateMind"]
 edition = "2021"
