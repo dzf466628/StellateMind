@@ -563,6 +563,9 @@ struct Progress {
     topic: String,
     depth: u64,
     updated_at: u64,
+    // 流式生成的节流游标：收到多少字、进度走到哪，避免每个 token 都碰一次状态
+    stream_chars: usize,
+    stream_pct: u64,
 }
 
 static PROGRESS: OnceLock<Mutex<Progress>> = OnceLock::new();
@@ -588,6 +591,8 @@ fn prog_begin(topic: &str, depth: u64, note: &str) {
         p.topic = topic.to_string();
         p.depth = depth;
         p.updated_at = now_ms();
+        p.stream_chars = 0;
+        p.stream_pct = 0;
     }
 }
 
@@ -627,6 +632,30 @@ pub fn progress_snapshot() -> Value {
         "depth": depth,
         "updatedAt": updated_at
     })
+}
+
+/// 流式生成的实时进度：llm.rs 的流式读取每收到一段内容就调一次。
+///
+/// 之前浮层的百分比是假的——只有 6%/96%/99%/100% 四个跳变点，模型生成期间
+/// 停在 6% 不动。现在按「已输出字数 / max_tokens」折算 6%→94% 的真实递增，
+/// 浮层能看到百分比随输出一路涨。evaluate / chat 没有活跃的 prog，直接忽略。
+pub fn note_stream_progress(chars: usize, max_tokens: u64) {
+    let Ok(mut p) = prog().lock() else { return };
+    if !p.active {
+        return;
+    }
+    let max = max_tokens.max(1) as f64;
+    let frac = (chars as f64 / max).min(1.0);
+    let pct = (6.0 + frac * 88.0) as u64;
+    // 节流：进度不足 2% 且字数不足 200 就不刷新
+    if pct <= p.stream_pct && chars.saturating_sub(p.stream_chars) < 200 {
+        return;
+    }
+    p.stream_pct = pct;
+    p.stream_chars = chars;
+    p.pct = p.pct.max(pct.min(94));
+    p.note = format!("AI 正在生成，已输出 {chars} 字…");
+    p.updated_at = now_ms();
 }
 
 // ================= 线性递进（chain）提示词 =================

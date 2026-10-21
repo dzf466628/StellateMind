@@ -517,8 +517,77 @@ fn evaluate_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<
     }
 }
 
-/// 调用 chat/completions，返回首个 choice 的 content 原文
+/// 调用 chat/completions，返回首个 choice 的 content 原文。
+///
+/// 用流式（stream:true）：整树生成的浮层要的是真实进度——百分比随输出
+/// 递增，而不是 6%/96% 两个跳变点。收完再拼成完整文本返回，对调用方透明。
+/// 少数中转站不支持 stream（返回普通 JSON），退回非流式重发一次。
 pub fn call_llm_raw(
+    cfg: &LlmConfig,
+    messages: &[Value],
+    max_tokens: u64,
+    temperature: f64,
+) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": true
+    });
+    let resp = client
+        .post(format!("{}/chat/completions", cfg.base_url))
+        .bearer_auth(&cfg.api_key)
+        .json(&body)
+        .send()
+        .map_err(|e| format!("请求失败: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().map_err(|e| e.to_string())?;
+        return Err(format!("API {status}: {}", truncate(&text, 300)));
+    }
+
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(resp);
+    let mut full = String::new();
+    let mut saw_stream = false;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取响应失败: {e}"))?;
+        let data = match line.trim().strip_prefix("data:") {
+            Some(d) => d.trim(),
+            None => continue,
+        };
+        saw_stream = true;
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(err) = v.get("error") {
+            return Err(format!("API 错误: {}", truncate(&err.to_string(), 300)));
+        }
+        if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+            full.push_str(delta);
+            crate::brainstorm::note_stream_progress(full.chars().count(), max_tokens);
+        }
+    }
+    if saw_stream {
+        if full.is_empty() {
+            return Err("流式响应没有内容（网关或模型可能不支持 stream）".into());
+        }
+        return Ok(full);
+    }
+    // 没看到任何 SSE 帧：服务端忽略了 stream 参数，按普通 JSON 重发
+    call_llm_raw_no_stream(cfg, messages, max_tokens, temperature)
+}
+
+/// 非流式兜底：一次性等完整响应（无实时进度）
+fn call_llm_raw_no_stream(
     cfg: &LlmConfig,
     messages: &[Value],
     max_tokens: u64,

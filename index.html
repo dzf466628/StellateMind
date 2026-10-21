@@ -168,6 +168,13 @@
   .tm-meta{font-size:10.5px;color:var(--faint);white-space:nowrap;flex:none}
   .agent-status.clickable{cursor:pointer}
   .agent-status.clickable:hover{border-color:var(--accent);color:var(--text)}
+  /* ---------- 极窄滚动条：颜色跟随当前主题的强调色 ---------- */
+  *{scrollbar-width:thin;scrollbar-color:var(--accent) transparent}
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--accent);border-radius:3px}
+  ::-webkit-scrollbar-thumb:hover{filter:brightness(1.25)}
+  ::-webkit-scrollbar-corner{background:transparent}
   /* 值守面板里的待办任务列表 */
   .cb-tasks{margin:4px 0 10px;border-top:1px solid rgba(96,168,216,.18);padding-top:9px}
   .cb-tasks-head{font-size:11.5px;color:var(--faint);margin-bottom:6px}
@@ -5170,7 +5177,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     }).then(function(p){
       // 外部 AI 值守中：切换结构也交给它做，界面只提示等待
       if(p && p.queued){
-        gwOpenQueued(dep, '已交给外部 AI，正在切换为「' + tName + '」…');
+        gwOpenQueued(dep, '已加入任务队列，正在切换为「' + tName + '」…');
         gwWaitExternal(function(){
           return api('api/graph').then(function(d){
             return !!(d && d.ok && d.graph && (d.graph.structure || 'tree') === target);
@@ -5195,7 +5202,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       }).then(function(p2){
         if(p2 && p2.queued){
           var beforeUpd = (state.graph && state.graph.updatedAt) || '';
-          gwOpenQueued(dep, '已交给外部 AI，正在重新生成「' + tName + '」…');
+          gwOpenQueued(dep, '已加入任务队列，正在重新生成「' + tName + '」…');
           gwWaitExternal(function(){
             return api('api/graph').then(function(d){
               return !!(d && d.ok && d.graph && d.graph.updatedAt !== beforeUpd);
@@ -6628,6 +6635,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     gw.mode = fromResume ? 'resume' : 'direct';
     if(depth) gw.depth = Math.max(2, Math.min(5, Number(depth) || 3));
     gw.parts = []; gw.form = 0; gw.lastTick = 0; gw.wb = false; gw.detached = false; gw.detachAt = 0; gw.t0 = performance.now();
+    gw.queued = false; gw.queuedAt = 0; gw.queuedNote = ''; gw.qPolls = 0;
     var el;
     if(el = $('gwPct')){ el.textContent = '0%'; el.style.display = ''; }
     if(el = $('gwNote')){ el.textContent = '正在调用 AI 生成整棵灵感树，请勿关闭页面…'; el.style.display = ''; }
@@ -6663,6 +6671,19 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       } else if(gw.seen && (gw.mode === 'resume' || gw.detached)){
         if(d.phase === 'error' && d.updatedAt > (gw.detachAt || 0)){ gwFail(d.note || '生成失败，请重试'); }
         else { gwWaitBoard(function(){ gwSucceed(function(){ pull(); toast('灵感树已生成', 2600); }); }); }
+      } else if(gw.queued && !d.active){
+        // 排队等待 / 刚被兜底线程接手：靠 prog 的结束信号收尾
+        var fresh = d.updatedAt && gw.queuedAt && d.updatedAt > gw.queuedAt;
+        if(gw.seen && d.phase === 'error'){
+          gwFail(d.note || '生成失败，请重试');
+        } else if(gw.seen && d.phase === 'done'){
+          gwWaitBoard(function(){ gwSucceed(function(){ pull(); toast('生成完成', 2600); }); });
+        } else if(!gw.seen && fresh && d.phase === 'done'){
+          // 任务太快，一次 active 都没轮到：按完成收尾
+          gwWaitBoard(function(){ gwSucceed(function(){ pull(); toast('生成完成', 2600); }); });
+        } else if(++gw.qPolls >= 1200){
+          gwFail('排队时间较长，可稍后刷新页面查看结果');
+        }
       } else if(gw.detached && ++gw.polls >= 300){
         gwFail('后台生成时间较长，可稍后刷新页面查看结果');
       } else if(gw.mode === 'resume' && ++gw.polls >= 5){
@@ -6740,9 +6761,17 @@ body.light .genwait{background:rgba(243,245,250,.92)}
   // 改成轮询「目标状态是否已达成」，达成后走同一套收尾。
   function gwOpenQueued(depth, note){
     gwOpen(false, depth);
-    clearInterval(gw.timer);          // 停掉基于内置进度的轮询
-    gw.detached = true;
-    var el = $('gwNote'); if(el) el.textContent = note || '已交给外部 AI，等待生成…';
+    if((typeof engineKind === 'function') && engineKind() === 'external'){
+      // 外部 AI 写回没有本地进度可跟：沿用「盯图变化」的旧路子
+      clearInterval(gw.timer);
+      gw.detached = true;
+    } else {
+      // 内置 / 自定义：兜底线程接手后 /api/progress 会活跃，
+      // 保留进度轮询，浮层能跟到真实的 0→100
+      gw.queued = true; gw.seen = false; gw.qPolls = 0;
+      gw.queuedAt = Date.now();
+    }
+    var el = $('gwNote'); if(el) el.textContent = note || '已加入任务队列，等待执行…';
   }
   function gwWaitExternal(check, after){
     var n = 0;
@@ -6849,7 +6878,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         $('suTopic').value = '';
         $('suReq').value = '';
         // 外部 AI 在别处生成，过场动画照常放，等到主题真的切过去再收尾
-        gwOpenQueued(depth, '已交给外部 AI，正在生成「' + topic + '」…');
+        gwOpenQueued(depth, '已加入任务队列，正在生成「' + topic + '」…');
         gwWaitExternal(function(){
           // 用 /api/graph 而不是 /api/health：health 会刷新在场心跳，
           // 前端自己轮询会把灯刷绿，造成"没有外部 AI 也一直绿"
