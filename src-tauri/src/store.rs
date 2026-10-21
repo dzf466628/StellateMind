@@ -640,6 +640,30 @@ pub fn busy_now(state: &AppState) -> bool {
         || GENERATING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 本机（内置 / 自定义引擎）是否在忙，**不含外部 AI 的 busy**。
+///
+/// 内置 / 自定义模式下决定「新请求要不要转入队列」用它：busy_now 会把外部 AI
+/// 的 busy 心跳也算进来，而外部生成一忙就是几十秒——用户切回内置后点的第一个
+/// 生成会被误判成忙、错误地进了队列。这里只认本机来源的 busy
+/// （fallback-llm / evaluate / chat 写的心跳 + 同步生成的 GENERATING 标志）。
+pub fn local_busy_now(state: &AppState) -> bool {
+    if GENERATING.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let now = now_ms();
+    for path in [state.heartbeat_path(), state.heartbeat_builtin_path()] {
+        let (ts, busy, src) = read_heartbeat_file(&path);
+        if busy
+            && ts > 0
+            && now.saturating_sub(ts) < BUSY_HOLD_MS
+            && !GUARD_SOURCES.contains(&src.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn agent_status(state: &AppState, port: u16) -> Value {
     let now = now_ms();
 

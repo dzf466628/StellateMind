@@ -906,10 +906,10 @@ fn route(
                 }));
             }
             "/api/generate" => {
-                // 只要用户选了「外部 AI」，请求就一律入队，不看它此刻在不在场。
-                // 在场判定留给了状态灯和内置让路；拿它来分流会让外部 AI 生成期间
-                // 的心跳空档把请求挤到内置（而内置已被用户关掉，于是报「未配置生成模型」）。
-                if crate::llm::external_selected(state) {
+                // 两种情况入队：用户选了「外部 AI」（一律入队），或本机正在生成
+                // （内置 / 自定义模式：正在跑的那条占着生成线程，后来的排队等它跑完，
+                // 由兜底线程按顺序接手）。曾经这里直接 429，前端表现为「动画一闪就没了」。
+                if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     let mode = payload.get("mode").and_then(|m| m.as_str()).unwrap_or("");
                     if mode == "expand" {
                         return enqueue(
@@ -931,8 +931,8 @@ fn route(
                 return crate::brainstorm::generate(state, &payload, false);
             }
             "/api/evaluate" => {
-                // 同 /api/generate：选了外部就入队，在场与否只影响状态灯
-                if crate::llm::external_selected(state) {
+                // 同 /api/generate：选了外部或本机在忙都入队
+                if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     return enqueue(
                         state,
                         "evaluate",
@@ -944,7 +944,7 @@ fn route(
                 return crate::brainstorm::evaluate(state, &payload, false);
             }
             "/api/chat" => {
-                if crate::llm::external_selected(state) {
+                if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
                     return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
                 }
@@ -1177,6 +1177,13 @@ fn enqueue(
     for k in keys {
         if let Some(v) = payload.get(*k) {
             item.insert((*k).to_string(), v.clone());
+        }
+    }
+    // 请求级模型覆盖一并入队：custom 模式下用户选的供应商只存在于请求体里，
+    // 不存进队列的话，兜底线程接手这条任务时会静默退回内置模型。
+    if let Some(llm) = payload.get("llm") {
+        if llm.is_object() {
+            item.insert("llm".to_string(), llm.clone());
         }
     }
     if let Some(Value::Object(ex)) = extra {
