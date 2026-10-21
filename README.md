@@ -115,6 +115,18 @@ POST /api/queue/consume
 - 评估结果先 `POST /api/meta {evaluations}`，再 `POST /api/queue/done {requestId}`。
 - 不认识的 type 也要 `POST /api/queue/done` 出队，别堵住队列。
 
+### 队列停止与继续执行
+
+换生成引擎 = 换人干活，所以 `POST /api/engine` 会把队列里**等待中**的任务全部标成
+`state:"stopped"`，响应里带 `stopped:N`。
+
+- 已停止的任务**不出现在 `GET /api/queue` 里**——外部 AI 取不到，避免切走之后又把旧任务写一遍。
+- 它仍留在 `pending.jsonl`，`GET /api/queue/tasks` 里状态是「已停止」，可以继续执行或删除。
+- 如果外部 AI 手里已有一份旧结果硬要写回，`POST /api/queue/consume` 返回
+  `skip:true, stopped:true`，不写入图。
+- 看板待办面板点「继续执行」：外部 AI 模式下发 `POST /api/queue/resume` 放回等待中；
+  内置 / 自定义模式下队列没人消费，前端会按原参数用当前模型的配置重新提交一次，成功后删掉旧项。
+
 ## 自检
 
 没有独立的自检脚本，两条接口就够：
@@ -164,11 +176,13 @@ Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单
 | POST | `/api/queue/consume` | 写回并幂等出队（expand / new-topic） |
 | POST | `/api/queue/done` | 只出队不写内容（evaluate / 未知 type） |
 | POST | `/api/queue/clear` | 清空队列 |
-| GET | `/api/queue/tasks` | 看板「待办任务」列表（带 等待中/处理中 状态，不刷新心跳） |
+| GET | `/api/queue/tasks` | 看板「待办任务」列表（等待中 / 处理中 / 已停止，不刷新心跳） |
 | POST | `/api/queue/remove` | 手动删除单条待办（看板面板用） |
-| POST | `/api/generate` | 整树生成 / 展开；外部 AI 在场时自动转为入队 |
-| POST | `/api/evaluate` | 四维评估；外部 AI 在场时转为入队 |
-| POST | `/api/chat` | 对话改图；外部 AI 在场时转为入队 |
+| POST | `/api/queue/stop` | 停止单条待办：不再被执行，留在队列里 |
+| POST | `/api/queue/resume` | 继续执行：放回等待中，并返回当前 engine |
+| POST | `/api/generate` | 整树生成 / 展开；选了外部 AI 时转为入队 |
+| POST | `/api/evaluate` | 四维评估；选了外部 AI 时转为入队 |
+| POST | `/api/chat` | 对话改图；选了外部 AI 时转为入队 |
 | POST | `/api/chat/reply` | 外部 AI 写回对话回执 |
 | POST | `/api/meta` | 写发散度、评估结果等元数据（不能覆盖 `nodes`） |
 | POST | `/api/event` | 追加交互事件 |
@@ -198,5 +212,8 @@ Rust 单元测试覆盖：写回出队（目标已删 / 重名 / 深链）、单
 
 - 内置模型同一时刻只跑一个生成任务，第二个请求会收到 429；生成期间其他 API 不受影响，
   进度轮询正常刷新。
+- 选了「外部 AI」但没接入时，生成请求会一直堆在待办里等（状态灯显示「等待外部 AI 接入」），
+  不会自动回落到内置模型——这是刻意的：用户选了什么就用什么。想让它立刻干活，把生成模型
+  切回内置 / 自定义；堆着的待办可在「待办任务」面板里删。
 - 仅 Windows（依赖 WebView2）。
 - API 没有鉴权，只靠绑定 `127.0.0.1` 隔离；不要把监听地址改成 `0.0.0.0`。

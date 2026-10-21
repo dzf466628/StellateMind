@@ -185,12 +185,19 @@
   .cb-task .t-st{font-size:11px;padding:1px 7px;border-radius:999px;flex:none}
   .cb-task .t-st.wait{background:rgba(148,163,184,.18);color:#94a3b8}
   .cb-task .t-st.run{background:rgba(245,158,11,.18);color:#f59e0b}
+  .cb-task .t-st.stop{background:rgba(239,68,68,.16);color:#f87171}
+  .cb-task .t-go{flex:none;background:none;border:1px solid rgba(96,168,216,.45);color:#8ec7ef;
+    border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer}
+  .cb-task .t-go:hover{background:rgba(96,168,216,.16)}
+  .cb-task .t-go:disabled{opacity:.45;cursor:default}
   .cb-task .t-del{flex:none;background:none;border:1px solid rgba(96,168,216,.3);color:var(--muted);
     border-radius:7px;padding:2px 8px;font-size:11px;cursor:pointer}
   .cb-task .t-del:hover{border-color:#ef4444;color:#fca5a5}
   .cb-empty{font-size:12px;color:var(--faint);padding:4px 0}
   body.light .cb-tasks{border-color:#E4E6F0}
   body.light .cb-task{color:#2A2E44;border-color:#EDEDF5}
+  body.light .cb-task .t-st.stop{background:#FEE2E2;color:#B91C1C}
+  body.light .cb-task .t-go{border-color:#B5D4F4;color:#185FA5}
   body.light .cb-task .t-del{border-color:#D8DAE8;color:#5A5F7A}
   .connectbox{position:fixed;right:18px;top:52px;z-index:40;width:min(440px,84vw);display:none;
     background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:11px 12px;
@@ -1373,6 +1380,15 @@ body.light .genwait{background:rgba(243,245,250,.92)}
       api('api/engine', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ engine: mode })
+      }).then(function(r){
+        // 换引擎会把队列里等待中的任务标记为已停止：说清楚停了几条，
+        // 并让待办面板立刻反映出来（那里有「继续执行」）
+        try{
+          if(r && r.stopped > 0){
+            toast('已停止 ' + r.stopped + ' 条待办，可在待办面板继续执行或删除', 3400);
+            cbLoadTasks();
+          }
+        }catch(e){}
       }).catch(function(){});
     }catch(e){}
   }
@@ -5908,7 +5924,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
         ti.className = 't-title';
         ti.textContent = t.title || t.type || t.id;
         var st = document.createElement('span');
-        st.className = 't-st ' + (t.status === '处理中' ? 'run' : 'wait');
+        st.className = 't-st ' + (t.status === '处理中' ? 'run' : (t.stopped ? 'stop' : 'wait'));
         st.textContent = t.status || '等待中';
         var del = document.createElement('button');
         del.className = 't-del'; del.textContent = '删除';
@@ -5920,10 +5936,78 @@ body.light .genwait{background:rgba(243,245,250,.92)}
           }).then(function(){ toast('已删除该待办', 1800); cbLoadTasks(); pollAgentStatus(); })
             .catch(function(e){ del.disabled = false; toast('删除失败：' + ((e && e.message) || e), 2400); });
         });
-        row.appendChild(ti); row.appendChild(st); row.appendChild(del);
+        row.appendChild(ti); row.appendChild(st);
+        // 已停止的任务给一个「继续执行」：外部 AI 模式下放回队列等它取；
+        // 内置 / 自定义模式没人消费队列，按原参数用当前模型重新提交一次。
+        if(t.stopped){
+          var go = document.createElement('button');
+          go.className = 't-go'; go.textContent = '继续执行';
+          go.addEventListener('click', function(){ cbResumeTask(t, go); });
+          row.appendChild(go);
+        }
+        row.appendChild(del);
         host.appendChild(row);
       });
     }).catch(function(){ host.textContent = '读取待办失败'; });
+  }
+  // 「继续执行」：把停止的任务放回可执行，再按当前引擎决定谁来跑
+  function cbResumeTask(t, btn){
+    if(btn) btn.disabled = true;
+    api('api/queue/resume', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ id: t.id })
+    }).then(function(r){
+      if(!r || !r.ok){ toast('该任务已不在队列里', 2400); cbLoadTasks(); return; }
+      if(r.engine === 'external'){
+        // 外部队列有人消费：放回等待中就够了
+        toast('已恢复，等待外部 AI 来取', 2400);
+        cbLoadTasks(); pollAgentStatus();
+        return;
+      }
+      // 内置 / 自定义：队列没有消费者，用当前模型配置重新提交这一条
+      var req = resubmitPayload(t);
+      if(!req){ toast('这类任务无法自动继续，请重新发起', 2800); cbLoadTasks(); return; }
+      api(req.path, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(req.body)
+      }).then(function(p){
+        if(p && p.queued){ toast('已重新排队，等待外部 AI', 2400); cbLoadTasks(); return; }
+        return api('api/queue/remove', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ id: t.id })
+        }).then(function(){
+          toast('已继续执行完成', 2200);
+          cbLoadTasks(); state.mtime = 0; pull();
+        });
+      }).catch(function(e){
+        if(btn) btn.disabled = false;
+        toast('继续执行失败：' + ((e && e.message) || e), 3200);
+      });
+    }).catch(function(e){
+      if(btn) btn.disabled = false;
+      toast('恢复失败：' + ((e && e.message) || e), 2600);
+    });
+  }
+  // 把一条队列项还原成对应的接口请求（继续执行用）
+  function resubmitPayload(t){
+    if(!t) return null;
+    if(t.type === 'expand' && t.nodeId){
+      return { path:'api/generate', body:{ mode:'expand', nodeId:t.nodeId, label:t.label || '',
+        topic:t.topic || '', requirement:t.requirement || '', divergeLevel:t.divergeLevel || 50 } };
+    }
+    if(t.type === 'new-topic' && t.topic){
+      return { path:'api/generate', body:{ mode:t.mode || 'new', topic:t.topic,
+        structure:t.structure || 'tree', depth:t.depth || 3, requirement:t.requirement || '',
+        divergeLevel:t.divergeLevel || 50 } };
+    }
+    if(t.type === 'evaluate'){
+      return { path:'api/evaluate', body:{ topic:t.topic || '', selected:t.selected || [] } };
+    }
+    if(t.type === 'chat'){
+      return { path:'api/chat', body:{ message:t.message || '', history:t.history || [],
+        topic:t.topic || '' } };
+    }
+    return null;
   }
   function renderConnectBox(s){
     var box = $('connectBox');

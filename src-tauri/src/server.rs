@@ -239,7 +239,12 @@ fn route(
                 crate::store::note_poll();
                 return Ok(json!({
                     "ok": true,
-                    "items": read_jsonl(&state.queue_path(), Some(200)),
+                    // 被用户「停止」的任务不出现在这里：外部 AI 不该再取它。
+                    // 它们仍留在 pending.jsonl 里，等用户在待办面板继续执行或删除。
+                    "items": read_jsonl(&state.queue_path(), Some(200))
+                        .into_iter()
+                        .filter(|v| v.get("state").and_then(|s| s.as_str()) != Some("stopped"))
+                        .collect::<Vec<_>>(),
                     // 每次拉队列都顺手提醒一句：空 items 不是收工信号。
                     // 有些 AI 会把「返回空」当成「任务做完了」，这行字就写在下一次
                     // 它必然会读到的位置。
@@ -254,6 +259,11 @@ fn route(
                 // 注意不刷新心跳、不记 poll——这是用户在看看板，不是外部 AI 在取活。
                 let items = read_jsonl(&state.queue_path(), Some(100));
                 let generating = crate::store::busy_now(state);
+                // 「处理中」只挂在第一条还活着的任务上：被停止的项仍排在队列里，
+                // 但它们不占排队位置，否则停掉队首之后第二条会一直显示成等待。
+                let first_live = items
+                    .iter()
+                    .position(|it| it.get("state").and_then(|s| s.as_str()) != Some("stopped"));
                 let tasks: Vec<Value> = items
                     .iter()
                     .enumerate()
@@ -273,8 +283,16 @@ fn route(
                             "chat" => "AI 对话改图".to_string(),
                             other => other.to_string(),
                         };
+                        let stopped = it.get("state").and_then(|s| s.as_str()) == Some("stopped");
                         o["title"] = json!(title);
-                        o["status"] = json!(if i == 0 && generating { "处理中" } else { "等待中" });
+                        o["stopped"] = json!(stopped);
+                        o["status"] = json!(if stopped {
+                            "已停止"
+                        } else if Some(i) == first_live && generating {
+                            "处理中"
+                        } else {
+                            "等待中"
+                        });
                         o
                     })
                     .collect();
@@ -661,7 +679,10 @@ fn route(
                 if !crate::llm::set_engine(&state.data_dir, mode) {
                     return Err((400, "engine 必须是 builtin / custom / external".into()));
                 }
-                return Ok(json!({ "ok": true, "engine": mode }));
+                // 换引擎 = 换人干活：队列里还没人认领的任务先停住，避免「切到内置后
+                // 外部 AI 回来又把旧任务写一遍」。停下的项留在待办面板，可继续执行或删除。
+                let stopped = crate::store::queue_stop_all(state);
+                return Ok(json!({ "ok": true, "engine": mode, "stopped": stopped }));
             }
             "/api/track" => {
                 // 使用统计埋点：前端功能入口调用，内存计数，退出时随 t=exit 一次性上报
@@ -859,10 +880,36 @@ fn route(
                     "total": count_jsonl(&state.queue_path())
                 }));
             }
+            "/api/queue/stop" => {
+                // 手动停止单条待办：不再被执行，但留在队列里（可继续执行或删除）
+                let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "id 必填".into()));
+                }
+                let ok = crate::store::queue_set_stopped(state, id, true);
+                return Ok(json!({ "ok": ok, "id": id, "stopped": true }));
+            }
+            "/api/queue/resume" => {
+                // 继续执行 = 把这条放回待执行。由谁真正来跑看当前引擎：
+                // external 会等外部 AI 来取；内置 / 自定义没有队列消费者，
+                // 前端拿到返回的 engine 后会用当前模型配置重新提交一次。
+                let id = payload.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id.is_empty() {
+                    return Err((400, "id 必填".into()));
+                }
+                let ok = crate::store::queue_set_stopped(state, id, false);
+                return Ok(json!({
+                    "ok": ok,
+                    "id": id,
+                    "stopped": false,
+                    "engine": crate::llm::engine_mode(&state.data_dir)
+                }));
+            }
             "/api/generate" => {
-                // 外部 AI 值守中：内置模型一律不参与，请求转投队列，
-                // 由外部 AI 取走后写回（整树重做也走 new-topic + replace）。
-                if crate::llm::external_takes_over(state) {
+                // 只要用户选了「外部 AI」，请求就一律入队，不看它此刻在不在场。
+                // 在场判定留给了状态灯和内置让路；拿它来分流会让外部 AI 生成期间
+                // 的心跳空档把请求挤到内置（而内置已被用户关掉，于是报「未配置生成模型」）。
+                if crate::llm::external_selected(state) {
                     let mode = payload.get("mode").and_then(|m| m.as_str()).unwrap_or("");
                     if mode == "expand" {
                         return enqueue(
@@ -884,7 +931,8 @@ fn route(
                 return crate::brainstorm::generate(state, &payload, false);
             }
             "/api/evaluate" => {
-                if crate::llm::external_takes_over(state) {
+                // 同 /api/generate：选了外部就入队，在场与否只影响状态灯
+                if crate::llm::external_selected(state) {
                     return enqueue(
                         state,
                         "evaluate",
@@ -896,7 +944,7 @@ fn route(
                 return crate::brainstorm::evaluate(state, &payload, false);
             }
             "/api/chat" => {
-                if crate::llm::external_takes_over(state) {
+                if crate::llm::external_selected(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
                     return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
                 }
@@ -1227,6 +1275,160 @@ mod concurrency_tests {
             elapsed.as_millis() < 1_500,
             "慢请求把 /api/health 堵住了：{elapsed:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 生成入口的分流：选了「外部 AI」就入队，不看值守此刻在不在场。
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn temp_state(tag: &str) -> (Arc<AppState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("smt_route_{tag}_{}", now_ms()));
+        let _ = std::fs::create_dir_all(dir.join("topics"));
+        (Arc::new(AppState::new(dir.clone())), dir)
+    }
+
+    /// 回归：外部 AI 值守不在场（生成期间心跳过期）时，生成请求仍须入队。
+    ///
+    /// 旧逻辑用 external_takes_over 分流，这个函数含「在场」判定：外部 AI 闷头
+    /// 生成那几十秒心跳会过期，用户此时点生成 → 判不在场 → 走同步路径 → 内置已按
+    /// 用户选择关掉 → 回「未配置生成模型（llm.json 已禁用或缺少 apiKey）」。
+    #[test]
+    fn generate_enqueues_even_when_external_agent_is_absent() {
+        let (state, dir) = temp_state("gen");
+        crate::llm::set_engine(&dir, "external");
+        crate::llm::set_enabled(&dir, false); // 前端切外部 AI 时的实际动作
+
+        assert!(!external_present(&state), "前提：没有任何外部心跳");
+        assert!(!crate::llm::external_takes_over(&state));
+        assert!(crate::llm::external_selected(&state));
+
+        let payload = json!({ "mode": "new", "topic": "回归主题", "depth": 3 });
+        let out = route(&state, &Method::Post, "/api/generate", || payload.clone())
+            .expect("选了外部 AI 就该入队，不该因为没有值守而报错");
+        assert_eq!(out["queued"], json!(true));
+        assert_eq!(count_jsonl(&state.queue_path()), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// evaluate / chat 与 generate 同一条规则
+    #[test]
+    fn evaluate_and_chat_enqueue_without_external_agent() {
+        let (state, dir) = temp_state("evchat");
+        crate::llm::set_engine(&dir, "external");
+        crate::llm::set_enabled(&dir, false);
+
+        let ev = json!({ "topic": "评估主题", "selected": [] });
+        let out = route(&state, &Method::Post, "/api/evaluate", || ev.clone())
+            .expect("选了外部 AI，评估应入队");
+        assert_eq!(out["queued"], json!(true));
+
+        let chat = json!({ "message": "把第三条换个说法", "topic": "评估主题" });
+        let out = route(&state, &Method::Post, "/api/chat", || chat.clone())
+            .expect("选了外部 AI，对话改图应入队");
+        assert_eq!(out["queued"], json!(true));
+
+        assert_eq!(count_jsonl(&state.queue_path()), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内置 / 自定义不能被误判成外部：那两条路径靠同步直调，不能进队列
+    #[test]
+    fn external_selected_only_for_external_engine() {
+        let (state, dir) = temp_state("sel");
+        assert!(!crate::llm::external_selected(&state), "默认引擎是 builtin");
+
+        assert!(crate::llm::set_engine(&dir, "custom"));
+        assert!(!crate::llm::external_selected(&state));
+
+        assert!(crate::llm::set_engine(&dir, "external"));
+        assert!(crate::llm::external_selected(&state));
+        // 选了外部但仍无人值守 → 只影响状态灯与让路，不影响分流判据
+        assert!(!external_present(&state));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 换引擎 → 队列里等待中的任务全部变「已停止」，外部 AI 也取不到它们
+    #[test]
+    fn switching_engine_stops_waiting_tasks() {
+        let (state, dir) = temp_state("stopall");
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"expand", "id":"q_a", "nodeId":"b1", "label":"甲"
+        }))
+        .unwrap();
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"evaluate", "id":"q_b", "topic":"T"
+        }))
+        .unwrap();
+
+        let out = route(&state, &Method::Post, "/api/engine", || json!({ "engine": "builtin" }))
+            .expect("切引擎应成功");
+        assert_eq!(out["stopped"], json!(2), "两条等待中的任务都该被停下");
+
+        // 外部 AI 拉队列时看不到它们（避免切走后旧任务被写回）
+        let q = route(&state, &Method::Get, "/api/queue", || json!({})).unwrap();
+        assert_eq!(q["items"].as_array().map(|a| a.len()), Some(0));
+
+        // 待办面板仍列出来，标成已停止，可继续执行
+        let t = route(&state, &Method::Get, "/api/queue/tasks", || json!({})).unwrap();
+        let tasks = t["tasks"].as_array().cloned().unwrap_or_default();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|x| x["stopped"] == json!(true)));
+        assert!(tasks.iter().all(|x| x["status"] == json!("已停止")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已停止的任务：写回必须被拒，且不能被静默出队（用户还能继续执行或删）
+    #[test]
+    fn consume_skips_stopped_request() {
+        let (state, dir) = temp_state("skip");
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"expand", "id":"q_s", "nodeId":"b1", "label":"甲"
+        }))
+        .unwrap();
+        assert!(crate::store::queue_set_stopped(&state, "q_s", true));
+
+        let out = route(&state, &Method::Post, "/api/queue/consume", || json!({
+            "requestId":"q_s", "type":"expand", "nodeId":"b1",
+            "branches":[{"label":"新分支","detail":"说明"}]
+        }))
+        .unwrap();
+        assert_eq!(out["skip"], json!(true));
+        assert_eq!(out["stopped"], json!(true));
+        assert_eq!(count_jsonl(&state.queue_path()), 1, "停止的任务不该被静默出队");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 继续执行 → 回到等待中，外部 AI 又能取到
+    #[test]
+    fn resume_puts_task_back_to_waiting() {
+        let (state, dir) = temp_state("resume");
+        append_jsonl(&state.queue_path(), &json!({
+            "type":"expand", "id":"q_r", "nodeId":"b1", "label":"甲"
+        }))
+        .unwrap();
+        assert!(crate::store::queue_set_stopped(&state, "q_r", true));
+
+        let out = route(&state, &Method::Post, "/api/queue/resume", || json!({ "id": "q_r" }))
+            .unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["engine"], json!("builtin"));
+
+        let t = route(&state, &Method::Get, "/api/queue/tasks", || json!({})).unwrap();
+        assert_eq!(t["tasks"][0]["stopped"], json!(false));
+        assert_eq!(t["tasks"][0]["status"], json!("等待中"));
+
+        // 标记被真正擦掉，不是留一个 stopped=false 的字段
+        let raw = std::fs::read_to_string(state.queue_path()).unwrap();
+        assert!(!raw.contains("\"stopped\""));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

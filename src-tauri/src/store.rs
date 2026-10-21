@@ -334,6 +334,92 @@ pub fn queue_remove(state: &AppState, request_id: &str) -> bool {
     removed
 }
 
+/// 队列项是否被用户按了「停止」。
+fn item_stopped(v: &Value) -> bool {
+    v.get("state").and_then(|s| s.as_str()) == Some("stopped")
+}
+
+/// 把队列里所有「等待中」的任务标记为已停止（切换生成引擎时调用）。
+///
+/// 语义：换引擎 = 换人干活，队列里还没人认领的活先停住，由用户在待办面板决定
+/// 「继续执行」还是删掉。已停止的项保持原样；解析不了的行原样保留——一次标记
+/// 绝不能把用户的队列写坏。
+pub fn queue_stop_all(state: &AppState) -> usize {
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state.queue_path();
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut stopped = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut v) => {
+                if !item_stopped(&v) {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("state".into(), json!("stopped"));
+                        obj.insert("stoppedAt".into(), json!(now_iso()));
+                    }
+                    stopped += 1;
+                }
+                out.push(v.to_string());
+            }
+            Err(_) => out.push(line.to_string()),
+        }
+    }
+    if stopped > 0 {
+        write_lines_atomic(&path, out);
+    }
+    stopped
+}
+
+/// 单条停止 / 恢复。返回是否找到了该条（找不到说明已被删或已出队）。
+pub fn queue_set_stopped(state: &AppState, request_id: &str, stopped: bool) -> bool {
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state.queue_path();
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut v) => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id == request_id {
+                    found = true;
+                    if let Some(obj) = v.as_object_mut() {
+                        if stopped {
+                            obj.insert("state".into(), json!("stopped"));
+                            obj.insert("stoppedAt".into(), json!(now_iso()));
+                        } else {
+                            // 恢复成「等待中」= 把标记整个删掉，别留一个 stopped=false 引歧义
+                            obj.remove("state");
+                            obj.remove("stoppedAt");
+                        }
+                    }
+                }
+                out.push(v.to_string());
+            }
+            Err(_) => out.push(line.to_string()),
+        }
+    }
+    if found {
+        write_lines_atomic(&path, out);
+    }
+    found
+}
+
+fn write_lines_atomic(path: &Path, lines: Vec<String>) {
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let _ = write_text_atomic(path, &text);
+}
+
 /// 对话回执：外部 AI 处理完 chat 请求后写这里，前端轮询取回复。
 pub fn chat_result_path(state: &AppState) -> PathBuf {
     state.data_dir.join("chat-results.json")
@@ -1459,6 +1545,15 @@ pub fn queue_consume(
             return Ok(json!({
                 "ok": true, "skip": true,
                 "message": format!("请求 {rid} 已不在队列中（已处理过），未重复写入")
+            }));
+        }
+        // 用户按过「停止」：这条已经作废，别把迟到的结果写进图里。
+        // 只 skip 不删——让它在待办面板里留着，用户还能看到并决定继续执行或删除。
+        if matched.as_ref().map(item_stopped).unwrap_or(false) {
+            write_heartbeat(state, false, source);
+            return Ok(json!({
+                "ok": true, "skip": true, "stopped": true,
+                "message": format!("请求 {rid} 已被用户停止，未写入（可在看板待办里继续执行）")
             }));
         }
         if let Some(m) = &matched {

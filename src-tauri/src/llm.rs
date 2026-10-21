@@ -166,10 +166,22 @@ pub fn set_engine(data_dir: &Path, mode: &str) -> bool {
     write_text_atomic(&path, &serde_json::to_string_pretty(&v).unwrap().as_str()).is_ok()
 }
 
-/// 「外部 AI 接管」的唯一判据：用户选了外部 AI **且**确实有外部值守在场。
-/// 选了内置 / 自定义时，哪怕还有旧的外部心跳，内置也不让路。
+/// 用户是否选择了「外部 AI」来处理生成——**不看它此刻在不在场**。
+///
+/// 这是 HTTP 生成入口（/api/generate、/api/evaluate、/api/chat）的分流判据：
+/// 选了外部就一律入队。曾经这里用 external_takes_over（含在场判定），后果是
+/// 外部 AI 闷头生成的那几十秒心跳会过期，用户此时点生成，请求既没入队（判不在场），
+/// 又调不了内置（切外部时兜底已按用户意愿关掉），最后报「未配置生成模型」。
+/// 「在场」现在只用于状态灯与内置让路，不再参与分流。
+pub fn external_selected(state: &AppState) -> bool {
+    engine_mode(&state.data_dir) == "external"
+}
+
+/// 「外部 AI 接管」的判据：用户选了外部 AI **且**确实有外部值守在场。
+/// 只用于「内置该不该让路」与状态展示；生成请求的分流请用 external_selected——
+/// 否则外部 AI 生成期间的心跳空档会让请求回落到内置（或直接报错）。
 pub fn external_takes_over(state: &AppState) -> bool {
-    engine_mode(&state.data_dir) == "external" && external_present(state)
+    external_selected(state) && external_present(state)
 }
 
 /// 值守线程：让路规则 + 幂等消费
@@ -237,8 +249,12 @@ pub fn spawn_fallback(state: Arc<AppState>) {
 
 fn read_queue_head(state: &AppState) -> Option<Value> {
     let text = std::fs::read_to_string(state.queue_path()).ok()?;
-    let first = text.split('\n').find(|l| !l.trim().is_empty())?;
-    serde_json::from_str(first).ok()
+    // 跳过被用户停止的项：它们留在队列里等人处理，但不是「待执行」的活。
+    // 只取第一条可执行的，后面的照旧按 FIFO 走。
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v.get("state").and_then(|s| s.as_str()) != Some("stopped"))
 }
 
 fn log_error(state: &AppState, message: &str) {
