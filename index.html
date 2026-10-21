@@ -6690,11 +6690,13 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     // 期间按 0.5/90ms 缓慢爬到 20% 封顶，真进度来了就覆盖（gwSetPct 只升不降）
     if(gw.crawl && (gw.pct || 0) < 20 && Date.now() - (gw.crawlTick || 0) > 300){
       gw.crawlTick = Date.now();
-      gwSetPct((gw.pct || 0) + 0.15);
+      gw.pctF = Math.max(gw.pctF || 0, gw.pct || 0) + 0.15;
+      gwSetPct(gw.pctF);
     } else if(Date.now() - (gw.noteAt || 0) > 3000 && !gw.crawl && (gw.pct || 0) < 94 && Date.now() - (gw.crawlTick || 0) > 500){
       // 生成段蠕动兜底：note 停留超 3 秒（后端 2 秒必刷都没刷 = 真卡了）缓慢爬向 94%
       gw.crawlTick = Date.now();
-      gwSetPct((gw.pct || 0) + 0.4);
+      gw.pctF = Math.max(gw.pctF || 0, gw.pct || 0) + 0.4;
+      gwSetPct(gw.pctF);
     }
     gw.form = Math.max(0.03, Math.min(1, (gw.pct || 0) / 100));
     var reveal = gw.form * gw.parts.length;
@@ -6789,7 +6791,7 @@ body.light .genwait{background:rgba(243,245,250,.92)}
     if(depth) gw.depth = Math.max(2, Math.min(5, Number(depth) || 3));
     gw.parts = []; gw.form = 0; gw.lastTick = 0; gw.wb = false; gw.detached = false; gw.detachAt = 0; gw.t0 = performance.now();
     gw.queued = false; gw.queuedAt = 0; gw.queuedNote = ''; gw.qPolls = 0;
-    gw.crawl = false; gw.noteAt = Date.now(); gw.crawlTick = 0;
+    gw.crawl = false; gw.noteAt = Date.now(); gw.crawlTick = 0; gw.pctF = 0;
     var el;
     if(el = $('gwPct')){ el.textContent = '0%'; el.style.display = ''; }
     if(el = $('gwNote')){ el.textContent = '正在调用 AI 生成整棵灵感树，请勿关闭页面…'; el.style.display = ''; }
