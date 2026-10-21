@@ -400,6 +400,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
             .map(|o| !o.is_empty())
             .unwrap_or(false);
         let has_images = images.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+        let img_total = images.as_array().map(|a| a.len()).unwrap_or(0);
         let mut image_desc = String::new();
         if has_images {
             match crate::llm::describe_images(state, &images) {
@@ -427,8 +428,9 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         // 智能结构选择：auto → 有图片直接走「单链反推」（用户要求：图片类强制单链）；
         // 纯文本材料才做轻量分类（失败兜底发散树，流程不中断）
         let (structure, single) = if requested == "auto" && has_images {
-            prog_set(6, "prepare", "AI 判断：图片素材 → 递进链（单链反推）");
-            ("chain".to_string(), true)
+            let note = if img_total > 1 { "每张图片一条支线" } else { "单链反推" };
+            prog_set(6, "prepare", &format!("AI 判断：图片素材 → 递进链（{note}）"));
+            ("chain".to_string(), img_total == 1)
         } else if requested == "auto" {
             prog_set(4, "prepare", "AI 正在判断适合的脑图结构…");
             let mut hint = format!("主题：{topic}\n");
@@ -462,7 +464,7 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         };
         prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
         let messages = if structure == "chain" {
-            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials, single, &images)
+            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials, single, &images, img_total)
         } else {
             build_new_topic_messages(&topic, depth, &requirement, diverge_level, &materials, &images)
         };
@@ -787,7 +789,7 @@ fn tone_of(lvl: u64) -> &'static str {
     }
 }
 
-fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool, images: &Value) -> Vec<Value> {
+fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value, single: bool, images: &Value, img_count: usize) -> Vec<Value> {
     let tone = tone_of(diverge);
     let has_material = material_block(materials).len() > 0;
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
@@ -797,10 +799,15 @@ fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge:
         "3) 第 k 层节点必须严格属于 layers 中第 k 个维度：label 是选项短名（4-14 字，尽量具体、有画面感）；detail 是一句 15-40 字的说明，写清该层的具体内容；"
     };
     // 单链模式（人物照片等已确定对象）：每层只有 1 个节点，特征必须来自材料/照片
-    let rule4 = if single {
-        "4) 这是一条【单一链】：每个节点下只给 1 个选项，选项必须来自材料或图片描述中真实可见的特征，禁止发散、禁止编造材料里没有的内容；"
+    // 图片反推规则三态：单图=严格单线；多图=每张图一条支线（每层节点数=图片数）；无图=通用
+    let rule4: String = if single {
+        "4) 这是一次【图片反推·单图】：把这张图片逆向拆解成一条构建链——**任何节点都只允许 1 个子节点，整条输出必须是一条单线，绝不允许出现分叉**；选项必须取自材料或图片描述中真实可见的特征；材料中的【要点大纲】就是现成的层骨架，直接采用（可细化措辞，不得改变维度）；".to_string()
+    } else if img_count >= 2 {
+        format!(
+            "4) 【图片反推·多图】：材料中有 {img_count} 张图片的独立描述（【图片 1】到【图片 {img_count}】）。层级序列 layers 是所有图片共用的维度；**每一层的子节点必须恰好 {img_count} 个，按编号顺序每张图片各对应一个节点**；每个节点的 label/detail 只能使用对应那张图片描述里的特征，图片之间不得混用特征；"
+        )
     } else {
-        "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；"
+        "4) 每个节点下给 2-3 个选项，且每个选项必须落在从根到该节点这条链路已确定的语境里，不许回到通用清单；".to_string()
     };
     let rule5 = if single {
         "5) 层层收束：越往下越具体、越聚焦；整条链 4-7 层（含根），每层只有 1 个节点；最后一个叶子节点的 detail 是从根到叶完整串联的**一段完整设定描述（100 字以上）**，像一段可直接使用的人物/对象完整设定；"
@@ -821,7 +828,7 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
 生成规则：\
 1) 整棵树共用同一条层级序列（layers），层名按排序原则拟定；用户指定了顺序就必须照用；\
 2) 层级排序原则：按「选择空间从小到大、对后续的约束从强到弱」——选项少、决定快、会约束后面内容的维度放最前（如 类型/基调/风格），可能性多、需要大量展开思考的维度放后面（如 剧情/细节/画面）；先收窄、后深入；\
-".to_string() + rule3 + rule4 + rule5 +
+".to_string() + rule3 + rule4.as_str() + rule5 +
 "6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。" + mat_rule;
     let depth_line = if single {
         "层数由特征维度决定（建议 4-7 层，含根），写进 JSON 的 layers 字段".to_string()
@@ -887,7 +894,8 @@ fn build_chain_expand_messages(
     };
     let sys = "你是一个「线性递进」头脑风暴引擎。请给当前节点生成“下一步”的 2-3 个选项：比当前节点更具体，且必须接住这条链路已确定的语境。\
 严格只输出一个 JSON 对象：{\"children\":[{\"label\":\"...\",\"detail\":\"...\"},...]}，不要输出其他内容。\
-label 是短名（4-14 字，具体、有画面感）；detail 一句话 15-40 字。";
+label 是短名（4-14 字，具体、有画面感）；detail 一句话 15-40 字。
+**类别约束（最重要）**：新选项必须严格属于「下一层维度」这一类别——与本层其他选项是同一类事物的不同具体化，绝不允许把其他维度的特征（如把服装细节混进场景层）塞进来；与已有兄弟选项互斥、不重复；若材料中有对应特征，优先取材于材料。";
     let user = format!(
         "主题：{}\n链路：{}\n当前节点层级：第 {} 层{}\n发散风格：{}（{}/100）\n{}只输出 JSON。",
         topic,
@@ -1152,7 +1160,7 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
         }
     }
     let messages = if target == "chain" {
-        build_chain_new_messages(&cur, depth, &req, level, &materials, false, &images)
+        build_chain_new_messages(&cur, depth, &req, level, &materials, false, &images, materials.as_array().map(|a| a.iter().filter(|m| m.get("name").and_then(|n| n.as_str()).unwrap_or("").starts_with("图片内容")).count()).unwrap_or(0))
     } else {
         build_new_topic_messages(&cur, depth, &req, level, &materials, &images)
     };
@@ -1165,7 +1173,7 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
         }
     };
     prog_set(96, "parse", "正在解析与校验数据…");
-    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur) } else { None };
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false) } else { None };
     let layers: Vec<String> = if target == "chain" {
         norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
             tree.get("layers")
@@ -1294,7 +1302,7 @@ fn gen_restructure(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Va
         }
     };
     prog_set(96, "parse", "正在解析与校验数据…");
-    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur) } else { None };
+    let norm = if target == "chain" { normalize_chain_tree(&tree, &cur, false) } else { None };
     let layers: Vec<String> = if target == "chain" {
         norm.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| {
             tree.get("layers")

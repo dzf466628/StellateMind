@@ -551,9 +551,9 @@ pub fn classify_structure(cfg: &LlmConfig, hint: &str) -> Result<(String, bool, 
     Ok((s, single, reason))
 }
 
-/// 用内置模型把图片转成文字描述——自定义供应商看不了图时的「眼睛」，也是
-/// 图片反推单链的素材来源。多角度采样（细节外观 / 场景光影 / 整体风格）+
-/// 要点大纲：单次描述必然遗漏细节，并集能显著补全；大纲直接作为单链骨架。
+/// 用内置模型把图片转成文字描述——「图片反推」的素材来源。
+/// **逐张描述**（多图时支线要能对应到具体图片）+ 共用维度大纲：
+/// 每张图片 = 一条支线，层级维度序列由所有图片共同归纳。
 pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
     let cfg = load_config(&state.data_dir)
         .ok_or_else(|| "内置模型未配置，无法识别图片".to_string())?;
@@ -570,52 +570,47 @@ pub fn describe_images(state: &AppState, images: &Value) -> Result<String, Strin
     if urls.is_empty() {
         return Err("没有有效图片".into());
     }
-    let angles: [(&str, &str); 3] = [
-        (
-            "细节外观",
-            "逐项描述画面中所有可见对象的外观细节：发型与发色、脸型与表情神态、服装款式与颜色（写明确颜色如「雾蓝色」）、配饰（耳饰/项链/包袋/眼镜等）、材质质感。只描述真实可见的内容，不要推测、不要遗漏。",
-        ),
-        (
-            "场景与光影",
-            "描述场景环境与光影：背景内容与纵深、光源方向与色温、逆光/侧光/柔光、散景与氛围、地面与出现的道具。只描述真实可见的内容。",
-        ),
-        (
-            "整体风格",
-            "用 3-5 句话概括整体：这是什么类型的图像（人像/产品/插画/截图等）、主体是谁或什么、正在做什么、整体色调与风格关键词（如：秋日暖调、胶片感、治愈系）。",
-        ),
-    ];
+    // 逐张描述：每张图一次调用，输出独立分节——支线与图片一一对应
     let mut sections: Vec<String> = Vec::new();
-    for (label, ask) in angles.iter() {
-        let mut blocks = vec![json!({
-            "type": "text",
-            "text": format!("观察这些图片，{}输出纯文本描述，不要客套。", ask)
-        })];
-        for u in &urls {
-            blocks.push(json!({ "type": "image_url", "image_url": { "url": u } }));
-        }
+    for (i, url) in urls.iter().enumerate() {
+        let blocks = vec![
+            json!({
+                "type": "text",
+                "text": "详细描述这张图：①外观细节（若有人物：发型发色、表情神态、服装款式与明确颜色、配饰、材质质感）②场景与光影（背景内容、光源方向与色温、散景、道具）③整体类型与色调风格关键词。只描述真实可见的内容，输出纯文本，不要客套。"
+            }),
+            json!({ "type": "image_url", "image_url": { "url": url } }),
+        ];
         let msgs = vec![json!({ "role": "user", "content": Value::Array(blocks) })];
         if let Ok(t) = call_llm_raw(&cfg, &msgs, 1500, 0.3) {
             if !t.trim().is_empty() {
-                sections.push(format!("【{}】\n{}", label, t.trim()));
+                sections.push(format!("【图片 {}】\n{}", i + 1, t.trim()));
             }
         }
     }
     if sections.is_empty() {
         return Err("图片识别失败".into());
     }
-    // 要点大纲：给单链一份现成的「图片反推」骨架（3-4 个维度，直接可用）
+    // 大纲：归纳所有图片共用的维度序列 + 每张图在每个维度下的特征
+    // （多图 = 多条平行支线的骨架；单图 = 一条单线的骨架）
     let mut blocks2 = vec![json!({
         "type": "text",
-        "text": "基于你看到的图片，为构建一条「图片反推」递进链输出要点大纲：3-4 个维度（例：人物基调 → 服装造型 → 姿态动作 → 场景氛围），每行格式「维度名：该维度下画面中真实可见的具体特征（40 字内）」。只输出大纲行，不要其他文字。"
+        "text": format!(
+            "接下来依次给出 {} 张图片。请为构建「图片反推」递进链输出大纲：先归纳 3-4 个所有图片共用的描述维度（例：人物基调 → 服装造型 → 姿态动作 → 场景氛围），然后每张图片一行，格式：\n维度序列：维度1 → 维度2 → 维度3\n图片1：维度1特征（30字内）｜维度2特征｜维度3特征\n图片2：…\n每个特征必须来自对应那张图片真实可见的内容。只输出大纲，不要其他文字。",
+            urls.len()
+        )
     })];
-    for u in &urls {
-        blocks2.push(json!({ "type": "image_url", "image_url": { "url": u } }));
+    for (i, url) in urls.iter().enumerate() {
+        blocks2.push(json!({
+            "type": "text",
+            "text": format!("以下是第 {} 张图片：", i + 1)
+        }));
+        blocks2.push(json!({ "type": "image_url", "image_url": { "url": url } }));
     }
     let msgs2 = vec![json!({ "role": "user", "content": Value::Array(blocks2) })];
-    if let Ok(t) = call_llm_raw(&cfg, &msgs2, 800, 0.3) {
+    if let Ok(t) = call_llm_raw(&cfg, &msgs2, 1200, 0.3) {
         if !t.trim().is_empty() {
             sections.push(format!(
-                "【要点大纲（图片反推骨架，可直接作为递进链的层）】\n{}",
+                "【要点大纲（图片反推骨架：共用维度序列 + 每张图片的特征行）】\n{}",
                 t.trim()
             ));
         }
