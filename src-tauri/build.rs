@@ -13,6 +13,8 @@ fn main() {
     // cargo 不会重跑 build.rs，desktop-dist 会一直是旧版
     println!("cargo:rerun-if-changed=../index.html");
     println!("cargo:rerun-if-changed=../vendor/three.min.js");
+    println!("cargo:rerun-if-changed=../vendor/xlsx.full.min.js");
+    println!("cargo:rerun-if-changed=../vendor/jszip.min.js");
     println!("cargo:rerun-if-changed=../vendor/app-icon.png");
 
     fs::create_dir_all(dist.join("vendor")).expect("创建 desktop-dist/vendor 失败");
@@ -24,6 +26,11 @@ fn main() {
     }
     fs::copy(root.join("vendor/three.min.js"), dist.join("vendor/three.min.js"))
         .expect("复制 vendor/three.min.js 失败");
+    // 聊天框拖附件：xlsx 解析 + docx 解压（jszip）
+    fs::copy(root.join("vendor/xlsx.full.min.js"), dist.join("vendor/xlsx.full.min.js"))
+        .expect("复制 vendor/xlsx.full.min.js 失败");
+    fs::copy(root.join("vendor/jszip.min.js"), dist.join("vendor/jszip.min.js"))
+        .expect("复制 vendor/jszip.min.js 失败");
     // 「关于」卡片的应用图标
     fs::copy(root.join("vendor/app-icon.png"), dist.join("vendor/app-icon.png"))
         .expect("复制 vendor/app-icon.png 失败");

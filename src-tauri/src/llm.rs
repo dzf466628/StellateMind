@@ -11,7 +11,7 @@
 use crate::store::{
     append_event, chat_result_put, clean_text, external_present, local_busy_now, now_iso,
     queue_consume, queue_remove, read_json_file, write_heartbeat, write_text_atomic, AppState,
-    GENERATING, MAX_LABEL_CHARS,
+    MAX_LABEL_CHARS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -515,6 +515,30 @@ fn evaluate_job(state: &Arc<AppState>, job: &Value, request_id: &str) -> Result<
             Err(e)
         }
     }
+}
+
+/// 用内置模型把图片转成文字描述——自定义供应商看不了图时的「眼睛」。
+/// 描述文本会作为材料交给用户选的模型，保留它的输出风格。
+pub fn describe_images(state: &AppState, images: &Value) -> Result<String, String> {
+    let cfg = load_config(&state.data_dir)
+        .ok_or_else(|| "内置模型未配置，无法识别图片".to_string())?;
+    let mut blocks = vec![json!({"type":"text","text":"请逐张详细描述这些图片的内容：其中的文字、数据、图表结构、布局和关键要点，尽量完整准确，供后续整理成思维导图使用。只输出描述文本，不要客套。"})];
+    let mut count = 0;
+    if let Some(arr) = images.as_array() {
+        for u in arr.iter().take(4) {
+            if let Some(url) = u.as_str() {
+                if !url.is_empty() {
+                    blocks.push(json!({"type":"image_url","image_url":{"url":url}}));
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return Err("没有有效图片".into());
+    }
+    let msgs = vec![json!({"role":"user","content": Value::Array(blocks)})];
+    call_llm_raw(&cfg, &msgs, 2000, 0.3)
 }
 
 /// 调用 chat/completions，返回首个 choice 的 content 原文。

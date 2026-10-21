@@ -993,7 +993,8 @@ fn route(
             "/api/chat" => {
                 if crate::llm::external_selected(state) || crate::store::local_busy_now(state) {
                     // 外部 AI 处理完后用 POST /api/chat/reply 回执，前端轮询取回复
-                    return enqueue(state, "chat", &payload, &["message", "history", "topic"], None);
+                    // materials（提取后的文本材料）随队列走；图片不入队（外部 AI 模式前端已剔除）
+                    return enqueue(state, "chat", &payload, &["message", "history", "topic", "materials"], None);
                 }
                 let mut shadow = json!({ "type": "chat" });
                 if let Some(v) = payload.get("message") {

@@ -5,7 +5,7 @@
 // 与 tnfb 的差异：数据层走 store.rs（桌面版多主题 + 原子写），模型层走 llm.rs（带纠错重试）。
 use crate::llm::{call_llm_json, LlmConfig};
 use crate::store::{
-    clean_text, find_node, now_iso, write_heartbeat, write_json_atomic, AppState,
+    clean_text, find_node, now_iso, write_json_atomic, AppState,
     GENERATING, MAX_DETAIL_CHARS, MAX_LABEL_CHARS,
 };
 use serde_json::{json, Map, Value};
@@ -77,26 +77,69 @@ fn tone_text(diverge_level: u64) -> &'static str {
     }
 }
 
+/// 把请求里携带的参考材料拼成可放进 prompt 的文本段（每条截 12 万字）。
+fn material_block(materials: &Value) -> String {
+    let Some(arr) = materials.as_array() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for m in arr.iter().take(10) {
+        let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("未命名");
+        let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("");
+        if text.trim().is_empty() {
+            continue;
+        }
+        let clipped: String = text.chars().take(120_000).collect();
+        out.push_str(&format!("\n【参考材料：{name}】\n{clipped}\n"));
+    }
+    out
+}
+
 fn build_new_topic_messages(
     topic: &str,
     depth: u64,
     requirement: &str,
     diverge_level: u64,
+    materials: &Value,
+    images: &Value,
 ) -> Vec<Value> {
     let sys = "你是一个头脑风暴引擎。严格只输出一个 JSON 对象，不要输出任何解释文字或 Markdown 代码块之外的内容。\
         JSON 结构：{\"label\":\"根节点名\",\"detail\":\"根节点一句话说明\",\"children\":[{\"label\":\"...\",\"detail\":\"...\",\"children\":[...]}]}\
-        要求：label 简短（4-12 字）；detail 是一句 15-40 字的说明；不要重复方向；不要输出注释。";
+        要求：label 简短（4-12 字）；detail 是一句 15-40 字的说明；不要重复方向；不要输出注释。\
+        如果提供了【参考材料】，必须从材料中提炼真实的要点作为分支，不要凭空发散。";
+    let mat = material_block(materials);
     let user = format!(
-        "主题：{topic}\n树深度：{depth} 层（含根节点）。{}\n发散风格：{}（发散度 {diverge_level}/100）\n{}只输出 JSON。",
+        "主题：{topic}\n树深度：{depth} 层（含根节点）。{}\n发散风格：{}（发散度 {diverge_level}/100）\n{}{}只输出 JSON。",
         depth_guide_text(depth),
         tone_text(diverge_level),
         if requirement.is_empty() {
             String::new()
         } else {
             format!("分层要求（必须遵守，逐层落实）：{requirement}\n")
+        },
+        if mat.is_empty() {
+            String::new()
+        } else {
+            format!("以下是根据材料做脑图的依据，分支必须来自材料内容：\n{mat}\n")
         }
     );
-    vec![json!({ "role": "system", "content": sys }), json!({ "role": "user", "content": user })]
+    let mut user_content: Value = json!(user);
+    // 图片：整树生成同样支持多模态输入（content 数组）
+    if let Some(imgs) = images.as_array().filter(|a| !a.is_empty()) {
+        let mut blocks = vec![json!({ "type": "text", "text": user })];
+        for u in imgs.iter().take(4) {
+            if let Some(url) = u.as_str() {
+                if !url.is_empty() {
+                    blocks.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+            }
+        }
+        user_content = Value::Array(blocks);
+    }
+    vec![
+        json!({ "role": "system", "content": sys }),
+        json!({ "role": "user", "content": user_content }),
+    ]
 }
 
 fn build_expand_messages(
@@ -346,10 +389,31 @@ fn generate_inner(state: &AppState, body: &Value, mode: &str) -> Result<Value, (
         };
         prog_begin(&topic, depth, &format!("生成「{}」", topic));
         prog_set(6, "stream", "AI 正在逐字生成，请勿关闭页面…");
+        let mut materials = body.get("materials").cloned().unwrap_or(Value::Null);
+        let mut images = body.get("images").cloned().unwrap_or(Value::Null);
+        // 整树生成带图片 + 自定义供应商：先让内置模型看图出描述，再交给自定义模型
+        let used_custom = body
+            .get("llm")
+            .and_then(|l| l.as_object())
+            .map(|o| !o.is_empty())
+            .unwrap_or(false);
+        if images.as_array().map(|a| !a.is_empty()).unwrap_or(false) && used_custom {
+            if let Ok(desc) = crate::llm::describe_images(state, &images) {
+                if !desc.trim().is_empty() {
+                    let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
+                    if let Some(arr) = materials.as_array_mut() {
+                        arr.push(entry);
+                    } else {
+                        materials = json!([entry]);
+                    }
+                    images = Value::Null;
+                }
+            }
+        }
         let messages = if structure == "chain" {
-            build_chain_new_messages(&topic, depth, &requirement, diverge_level)
+            build_chain_new_messages(&topic, depth, &requirement, diverge_level, &materials)
         } else {
-            build_new_topic_messages(&topic, depth, &requirement, diverge_level)
+            build_new_topic_messages(&topic, depth, &requirement, diverge_level, &materials, &images)
         };
         let max_tokens = if depth >= 4 { 20000 } else { 9000 };
         let tree = match call_llm_json(&cfg, messages, max_tokens, 0.4 + (diverge_level as f64 / 100.0) * 0.6, &state.data_dir) {
@@ -670,7 +734,7 @@ fn tone_of(lvl: u64) -> &'static str {
     }
 }
 
-fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64) -> Vec<Value> {
+fn build_chain_new_messages(topic: &str, depth: u64, requirement: &str, diverge: u64, materials: &Value) -> Vec<Value> {
     let tone = tone_of(diverge);
     let sys = "你是一个「线性递进」头脑风暴引擎：围绕主题沿一条思路层层深入，每一层只聚焦一个维度，下一层必须站在上一层确定的语境里继续具体化——像一步步写出一段完整描述，而不是把维度平铺成并列分类。\
 严格只输出一个 JSON 对象，不要输出任何解释文字或代码块之外的内容。\
@@ -683,7 +747,7 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
 5) 层层收束：越往下越具体、越聚焦；允许部分选项提前收尾，不必每条都走满全部层；规模控制：3 层以内约 15~40 个节点，4~5 层约 40~80 个节点；\
 6) 同一层只能是同一个维度，禁止把不同维度混在同一层的兄弟节点里。";
     let user = format!(
-        "主题：{}\n共 {} 层（沿层级序列从第 1 个维度递进到第 {} 个维度）\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}现在只输出 JSON。",
+        "主题：{}\n共 {} 层（沿层级序列从第 1 个维度递进到第 {} 个维度）\n层级序列：{}\n发散风格：{}（发散度 {}/100）\n{}{}现在只输出 JSON。",
         topic,
         depth,
         depth,
@@ -698,6 +762,15 @@ JSON 结构：{\"layers\":[\"层1名\",\"层2名\",\"层3名\"],\"root\":{\"labe
             String::new()
         } else {
             format!("分层要求（必须遵守）：{}\n", requirement)
+        },
+        {
+            // 参考材料：递进链的分支也必须来自材料内容
+            let mat = material_block(materials);
+            if mat.is_empty() {
+                String::new()
+            } else {
+                format!("以下是做脑图的依据材料，各层选项必须从材料中提炼：{}\n", mat)
+            }
         }
     );
     vec![json!({"role":"system","content":sys}), json!({"role":"user","content":user})]
@@ -924,10 +997,11 @@ fn gen_regen(state: &AppState, body: &Value, cfg: &LlmConfig) -> Result<Value, (
     }
     prog_begin(&cur, depth, &format!("正在以「{}」结构重新生成…", if target == "chain" { "递进链" } else { "发散树" }));
     prog_set(6, "stream", "AI 正在重新生成，请勿关闭页面…");
+    let materials = body.get("materials").cloned().unwrap_or(Value::Null);
     let messages = if target == "chain" {
-        build_chain_new_messages(&cur, depth, &req, level)
+        build_chain_new_messages(&cur, depth, &req, level, &materials)
     } else {
-        build_new_topic_messages(&cur, depth, &req, level)
+        build_new_topic_messages(&cur, depth, &req, level, &materials, &Value::Null)
     };
     let max_tokens = if depth >= 4 { 20000 } else { 9000 };
     let tree = match call_llm_json(cfg, messages, max_tokens, 0.4 + (level as f64 / 100.0) * 0.6, &state.data_dir) {
@@ -1533,7 +1607,13 @@ fn execute_chat_actions(
     (changes, notes)
 }
 
-fn build_chat_messages(graph: &Value, message: &str, history: &Value) -> Vec<Value> {
+fn build_chat_messages(
+    graph: &Value,
+    message: &str,
+    history: &Value,
+    materials: &Value,
+    images: &Value,
+) -> Vec<Value> {
     let sys = "你是脑图编辑助手，可以直接修改用户的脑图。严格只输出一个 JSON 对象，格式：\
         {\"reply\":\"用中文简短说明你做了哪些修改或回答用户\",\"actions\":[...]}。\
         actions 每项是一种操作：\
@@ -1541,7 +1621,9 @@ fn build_chat_messages(graph: &Value, message: &str, history: &Value) -> Vec<Val
         {\"op\":\"update\",\"node\":\"<节点id>\",\"label\":\"...\",\"detail\":\"...\"}（label/detail 至少给一个）；\
         {\"op\":\"delete\",\"node\":\"<节点id>\"}（会连同子树删除，root 不可删）。\
         要求：label 4-12 字，detail 一句 15-40 字；新增节点不要与同级已有节点重复；\
-        root 是根节点 id；纯提问或不需要修改时 actions 返回 []。只输出 JSON，不要其他文字。";
+        root 是根节点 id；纯提问或不需要修改时 actions 返回 []。\
+        用户可能附上文件/表格/图片等【材料】：材料里有结构化信息时，按用户意图提炼成节点加进脑图；\
+        图片材料请结合画面内容分析。只输出 JSON，不要其他文字。";
     let mut msgs = vec![json!({ "role": "system", "content": sys })];
     if let Some(h) = history.as_array() {
         for item in h
@@ -1567,11 +1649,37 @@ fn build_chat_messages(graph: &Value, message: &str, history: &Value) -> Vec<Val
         }
     }
     let topic = graph.get("topic").and_then(|t| t.as_str()).unwrap_or("");
+    // 材料作为独立消息插入：不受 user_msg 的 1000 字截断影响
+    if let Some(arr) = materials.as_array() {
+        for m in arr.iter().take(10) {
+            let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("未命名");
+            let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            if text.trim().is_empty() {
+                continue;
+            }
+            let clipped: String = text.chars().take(120_000).collect();
+            msgs.push(json!({ "role": "user", "content": format!("【材料：{name}】\n{clipped}") }));
+            msgs.push(json!({ "role": "assistant", "content": "材料已收到，请继续说明需求。" }));
+        }
+    }
     let user_msg: String = message.chars().take(1000).collect();
-    msgs.push(json!({
-        "role": "user",
-        "content": format!("当前脑图「{topic}」的完整结构（[id] 缩进表示层级）：\n{}\n\n用户要求：{user_msg}\n只输出 JSON。", render_tree_text(graph))
-    }));
+    let mut user_content: Value = json!(format!(
+        "当前脑图「{topic}」的完整结构（[id] 缩进表示层级）：\n{}\n\n用户要求：{user_msg}\n只输出 JSON。",
+        render_tree_text(graph)
+    ));
+    // 图片：最后一条 user 消息改为内容块数组（OpenAI 兼容的多模态形式）
+    if let Some(imgs) = images.as_array().filter(|a| !a.is_empty()) {
+        let mut blocks = vec![json!({ "type": "text", "text": user_content })];
+        for u in imgs.iter().take(4) {
+            if let Some(url) = u.as_str() {
+                if !url.is_empty() {
+                    blocks.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+            }
+        }
+        user_content = Value::Array(blocks);
+    }
+    msgs.push(json!({ "role": "user", "content": user_content }));
     msgs
 }
 
@@ -1588,6 +1696,22 @@ pub fn chat(
         .and_then(|m| m.as_str())
         .map(str::trim)
         .unwrap_or("");
+    // 带材料/图片时允许不写字：给一句默认指令
+    let has_material = body
+        .get("materials")
+        .and_then(|m| m.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let has_images = body
+        .get("images")
+        .and_then(|m| m.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let message = if message.is_empty() && (has_material || has_images) {
+        "分析这些材料，把要点整理进脑图"
+    } else {
+        message
+    };
     if message.is_empty() {
         return Err((400, "消息不能为空".into()));
     }
@@ -1623,17 +1747,56 @@ fn chat_inner(
 ) -> Result<Value, (u16, String)> {
     let cfg: LlmConfig = resolve_llm(state, body)?;
     let history = body.get("history").cloned().unwrap_or(Value::Null);
-    let messages = build_chat_messages(graph, message, &history);
+    let mut materials = body.get("materials").cloned().unwrap_or(Value::Null);
+    let mut images = body.get("images").cloned().unwrap_or(Value::Null);
     let lvl = graph.get("divergeLevel").and_then(|d| d.as_u64()).unwrap_or(50);
-    let parsed = call_llm_json(&cfg, messages, 6000, 0.5 + (lvl as f64 / 100.0) * 0.4, &state.data_dir)
-        .map_err(|e| (500, e))?;
-    let reply: String = parsed
+    let temp = 0.5 + (lvl as f64 / 100.0) * 0.4;
+    let has_images = images.as_array().map(|a| !a.is_empty()).unwrap_or(false);
+    let used_custom = body
+        .get("llm")
+        .and_then(|l| l.as_object())
+        .map(|o| !o.is_empty())
+        .unwrap_or(false);
+    // 两段式：自定义供应商多半看不了图——先用内置模型把图片转成文字描述，
+    // 描述作为材料交给自定义模型，既保住用户选的模型，又不会丢图片信息
+    if has_images && used_custom {
+        match crate::llm::describe_images(state, &images) {
+            Ok(desc) if !desc.trim().is_empty() => {
+                let entry = json!({ "name": "图片内容（内置模型识别）", "text": desc });
+                if let Some(arr) = materials.as_array_mut() {
+                    arr.push(entry);
+                } else {
+                    materials = json!([entry]);
+                }
+                images = Value::Null;
+            }
+            _ => { /* 内置识别失败：保留 images，让自定义模型自己试，失败再回退 */ }
+        }
+    }
+    let messages = build_chat_messages(graph, message, &history, &materials, &images);
+    let (parsed, via_fallback) = match call_llm_json(&cfg, messages.clone(), 6000, temp, &state.data_dir) {
+        Ok(v) => (v, false),
+        Err(e) if has_images && used_custom => match crate::llm::load_config(&state.data_dir) {
+            Some(fb) => (
+                call_llm_json(&fb, messages, 6000, temp, &state.data_dir).map_err(|e2| {
+                    (500, format!("{e}；改用内置模型重试仍失败：{e2}"))
+                })?,
+                true,
+            ),
+            None => return Err((500, e)),
+        },
+        Err(e) => return Err((500, e)),
+    };
+    let mut reply: String = parsed
         .get("reply")
         .and_then(|r| r.as_str())
         .unwrap_or("已完成。")
         .chars()
         .take(800)
         .collect();
+    if via_fallback {
+        reply.push_str("\n（自定义模型无法处理图片，已自动改用内置模型）");
+    }
     let actions = parsed.get("actions").cloned().unwrap_or(Value::Null);
     // 写盘段：拿写锁 → 重新读磁盘最新图 → 在最新图上重放 actions。
     // 生成期间外部 AI 可能已经改过这张图（外部模型优先级最高），
