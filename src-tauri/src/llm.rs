@@ -6,8 +6,8 @@
 //   3. 失败退避 —— API 出错后退避重试，避免烧坏队列；错误写入 interactions.jsonl 可查
 //
 // 配置：数据目录 llm.json（首次启动自动写入默认值，用户可编辑关闭）：
-//   { "enabled": true, "baseUrl": "https://api.agnes-ai.cn/v1",
-//     "apiKey": "sk-...", "model": "agnes-3.0-flash" }
+//   { "enabled": true, "baseUrl": "https://dudua.synology.me:8443/dudu-api/v1",
+//     "apiKey": "sk-...", "model": "dudu-1.0-flash" }
 use crate::store::{
     append_event, chat_result_put, clean_text, external_present, local_busy_now, now_iso,
     queue_consume, queue_remove, read_json_file, write_heartbeat, write_text_atomic, AppState,
@@ -50,7 +50,7 @@ fn deobfuscate_key(k_b64: &str) -> String {
         .collect()
 }
 
-/// 首次启动写入默认配置（Agnes 3.0 Flash 兜底）
+/// 首次启动写入默认配置（dudu-1.0-flash 兜底，走 dudu-api 网关）
 pub fn seed_config(data_dir: &Path) {
     let path = config_path(data_dir);
     if path.exists() {
@@ -58,9 +58,9 @@ pub fn seed_config(data_dir: &Path) {
     }
     let default = json!({
         "enabled": true,
-        "baseUrl": "https://api.agnes-ai.cn/v1",
-        "apiKey": "sk-m0YWHtCz5CQbNILFNigFqO1TW8IdbPL7phz0EZP9xllj3HFP",
-        "model": "agnes-3.0-flash",
+        "baseUrl": "https://dudua.synology.me:8443/dudu-api/v1",
+        "apiKey": "sk-dudu_e27ba0d0209e057a40088ba744e05410f5335b65e51bb96f",
+        "model": "dudu-1.0-flash",
         "note": "兜底大模型：无外部 AI 接入时自动消费看板生成队列；enabled=false 关闭。也支持 {\"k\":\"<base64混淆>\"} 形式（与 tnfb 网页版互通）"
     });
     let _ = write_text_atomic(&path, &serde_json::to_string_pretty(&default).unwrap());
@@ -100,7 +100,7 @@ pub fn load_config(data_dir: &Path) -> Option<LlmConfig> {
             file.as_ref()
                 .and_then(|v| v.get("baseUrl").and_then(|b| b.as_str()).map(String::from))
         })
-        .unwrap_or_else(|| "https://api.agnes-ai.cn/v1".into())
+        .unwrap_or_else(|| "https://dudua.synology.me:8443/dudu-api/v1".into())
         .trim_end_matches('/')
         .to_string();
     let model = env_model
@@ -108,7 +108,7 @@ pub fn load_config(data_dir: &Path) -> Option<LlmConfig> {
             file.as_ref()
                 .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
         })
-        .unwrap_or_else(|| "agnes-3.0-flash".into());
+        .unwrap_or_else(|| "dudu-1.0-flash".into());
     Some(LlmConfig {
         enabled,
         base_url,
@@ -418,7 +418,7 @@ fn expand_job(
         "type": "expand",
         "nodeId": node_id,
         "branches": branches,
-        "generatedBy": "agnes-fallback"
+        "generatedBy": "dudu-fallback"
     });
     let outcome = queue_consume(state, &result, FALLBACK_SOURCE).map_err(|(_, e)| e)?;
     let _ = append_event(
